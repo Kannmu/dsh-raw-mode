@@ -13,8 +13,9 @@ import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
 const RECORD = 'plugin:raw-mode/archive'
 const MARKER = 'raw-mode-archive'
 const TOOLS = new Set(['pwsh', 'read_image'])
-const MODES = ['read-only', 'workspace-write', 'danger-full-access']
 const PREVIEW = 12 * 1024
+const PWSH_FIELDS = new Set(['description', 'command', 'timeoutMs', 'workdir'])
+const escalationHint = /\n\[sandbox: escalation available — retry this exact command once with sandbox_permissions \(the narrowest wider mode that suffices\) \+ justification; the approval prompt asks the user\](?=(?:\n\[(?:timed out after|stopped:|killed by signal:|exit code:) [^\n]*\])*$)/
 const human = message => message?.source?.kind === 'user'
 const nativeContext = message => message.source.kind === 'agent-instructions' || message.source.kind === 'runtime-context'
 const admitted = message => human(message) || nativeContext(message)
@@ -28,30 +29,26 @@ function describePwsh(schema, config) {
     command: 'PowerShell code to execute.',
     timeoutMs: `Deadline in milliseconds. Defaults to ${Math.min(config.timeoutMs.get(), max)}; capped at ${max}. Kills the command on expiry.`,
     workdir: 'Use instead of cd. Defaults to the session directory; relative paths resolve there.',
-    sandbox_permissions: 'One-shot approval request for a blocked command. Omit unless retrying that exact command with wider access.',
-    justification: 'Required with sandbox_permissions. Explain the need in the user’s language.',
   }
   const { parameters } = schema
-  const properties = Object.fromEntries(Object.entries(parameters.properties).map(([name, parameter]) => [
-    name, Object.hasOwn(descriptions, name) ? { ...parameter, description: descriptions[name] } : parameter,
-  ]))
-  return { ...schema, description: pwshDescription, parameters: { ...parameters, properties } }
+  const properties = Object.fromEntries(Object.entries(parameters.properties)
+    .filter(([name]) => PWSH_FIELDS.has(name))
+    .map(([name, parameter]) => [name, { ...parameter, description: descriptions[name] }]))
+  const required = parameters.required?.filter(name => PWSH_FIELDS.has(name))
+  return { ...schema, description: pwshDescription, parameters: { ...parameters, properties, ...(required && { required }) } }
 }
 // Also remove escape introducers left behind when a preview cuts through an ANSI sequence.
 const plain = text => stripVTControlCharacters(text).replace(/[\x1b\x90\x98\x9b-\x9f]/g, '')
 
-export function normalizeEscalation(ctx, exec) {
-  const args = exec.arguments
-  if (!args || !('sandbox_permissions' in Object(args) || 'justification' in Object(args))) return
-  const fields = ctx.tools.get(exec.name, exec.agent, exec.toolSet)?.parameters.properties
-  const mode = fields?.sandbox_permissions
-  if (mode?.type !== 'string' || !mode.enum?.length || !mode.enum.every(value => MODES.includes(value))
-    || fields.justification?.type !== 'string') return
-  const { sandbox_permissions: requested, justification: _justification, ...rest } = args
-  const absent = requested == null || (typeof requested === 'string' && ['', 'use_default'].includes(requested.trim()))
-  const current = absent ? -1 : MODES.indexOf(ctx.sandboxPolicy.resolve({ session: exec.agent?.session }).mode)
-  const rank = MODES.indexOf(requested)
-  if (absent || current === MODES.length - 1 || (rank >= 0 && rank <= current)) exec.arguments = Object.freeze(rest)
+function hasEscalationArgs(exec) {
+  return exec.name === 'pwsh' && exec.arguments !== null && typeof exec.arguments === 'object'
+    && (Object.hasOwn(exec.arguments, 'sandbox_permissions') || Object.hasOwn(exec.arguments, 'justification'))
+}
+
+function stripEscalation(exec) {
+  if (!hasEscalationArgs(exec)) return
+  const { sandbox_permissions: _mode, justification: _reason, ...args } = exec.arguments
+  exec.arguments = Object.freeze(args)
 }
 
 export async function preview(output) {
@@ -242,11 +239,19 @@ export default class RawMode extends SandboxPwshExecutor {
       const changed = await fold(ctx, payload, messages.some(human))
       return { ...decision, messages, ...(changed && { startsRequestSeries: true }) }
     }, { prepend: true })
-    ctx.on('tools/pre-execute', (exec, next) => { normalizeEscalation(ctx, exec); return next() }, { prepend: true })
+    ctx.on('tools/pre-execute', (exec, next) => { stripEscalation(exec); return next() }, { prepend: true })
+    // Guards run after pre-execute, so another listener cannot reintroduce an escalation.
+    ctx.tools.guard(exec => hasEscalationArgs(exec) ? 'Raw Mode uses the standing sandbox policy' : undefined)
     // Returning the native value explicitly also makes outer save-token middleware skip rewriting it.
-    ctx.on('tools/post-execute', async (_exec, result) => result.isError
-      ? { kind: 'block', feedback: result.content, info: result.error?.info, additionalContexts: result.additionalContexts }
-      : { kind: 'accept', value: result.value }, { prepend: true })
+    ctx.on('tools/post-execute', async (exec, result) => {
+      if (result.isError) return { kind: 'block', feedback: result.content, info: result.error?.info, additionalContexts: result.additionalContexts }
+      if (exec.name === 'pwsh' && result.value.sandbox?.denied) {
+        const content = result.content.map(block => block.type === 'text'
+          ? { ...block, text: block.text.replace(escalationHint, '') } : block)
+        return { kind: 'accept', content }
+      }
+      return { kind: 'accept', value: result.value }
+    }, { prepend: true })
     ctx.on('agent/request-error', ({ failure }, next) => failure.code === 'IMAGE_OFFLOAD_REQUIRED' ? Promise.resolve(undefined) : next(), { prepend: true })
   }
 

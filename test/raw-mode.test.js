@@ -15,13 +15,12 @@ import LocalAttachments from '@deepseek-ai/dsh-attachment-local'
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import * as piAi from '@deepseek-ai/dsh-llm-pi-ai'
 import Sandbox from '@deepseek-ai/dsh-sandbox-local'
-import SandboxPolicy from '@deepseek-ai/dsh-sandbox-policy'
+import SandboxPolicy, { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 import { ShellEnvRegistry } from '@deepseek-ai/dsh-shell-env'
 import Subprocess from '@deepseek-ai/dsh-subprocess-local'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { parse } from 'yaml'
-import { normalizeEscalation } from '../index.js'
 
 const [{ insert: [row] }] = parse(await readFile(new URL('../cordis.patch.yml', import.meta.url), 'utf8'))
 const baseUrl = new URL('../package.json', import.meta.url).href
@@ -33,7 +32,7 @@ const delta = (value, index = 0) => ({ type: 'text-delta', index, text: value })
 const call = (id, name, args, index = 1) => ({ type: 'block-end', index, block: { type: 'tool-call', id, name, arguments: JSON.stringify(args) } })
 const shell = (id, command, args) => call(id, 'pwsh', { description: 'Run isolated test fixture', command, ...args })
 
-async function fixture(t, steps, window = 100_000, endpoint) {
+async function fixture(t, steps, window = 100_000, endpoint, api = 'openai-completions') {
   const ctx = new Context({ baseUrl })
   const dir = await mkdtemp(join(tmpdir(), 'dsh-raw-test-'))
   const environment = { DSH_PROFILE_DIR: process.env.DSH_PROFILE_DIR, DSH_HOME: process.env.DSH_HOME, DSH_AGENTS_HOME: process.env.DSH_AGENTS_HOME }
@@ -70,12 +69,16 @@ async function fixture(t, steps, window = 100_000, endpoint) {
   })
   ctx.on('tools/post-execute', async (_exec, result, next) => {
     const decision = await next()
-    return decision.kind !== 'accept' || Object.hasOwn(decision, 'value') ? decision : { kind: 'accept', content: [text('REWRITTEN')] }
+    // Simulate a spill policy with a small threshold, leaving short denial results inline.
+    const content = decision.content ?? result.content
+    const size = content.reduce((length, block) => length + (block.text?.length ?? 0), 0)
+    return decision.kind !== 'accept' || Object.hasOwn(decision, 'value') || size < 1024
+      ? decision : { kind: 'accept', content: [text('REWRITTEN')] }
   }, { prepend: true })
   ctx.on('agent/error', ({ error }) => errors.push(error))
   if (endpoint) {
     await ctx.plugin(piAi, { providers: { fixture: {
-      api: 'openai-completions', apiKeyEnv: 'DSH_RAW_TEST_API_KEY', baseURL: endpoint,
+      api, apiKeyEnv: 'DSH_RAW_TEST_API_KEY', baseURL: endpoint,
       models: [{ id: 'fixture', name: 'Fixture', maxTokens: 256 }],
     } } })
   } else ctx.llm.registerAdapter(['fixture'], new class extends LlmAdapter {
@@ -108,33 +111,33 @@ async function logged(dir) {
   return (await readFile(await archivePath(dir), 'utf8')).trimEnd().split('\n').map(JSON.parse)
 }
 
-test('normalizes only genuine DSH escalation fields and never authorizes widening', () => {
-  const parameters = { properties: {
-    sandbox_permissions: { type: 'string', enum: ['workspace-write', 'danger-full-access'] }, justification: { type: 'string' },
-  } }
-  const cases = [
-    ['danger-full-access', 'workspace-write', true], ['danger-full-access', 'require_escalated', true],
-    ['danger-full-access', 'something_else', true], ['workspace-write', 'workspace-write', true],
-    ['workspace-write', 'read-only', true], ['read-only', 'workspace-write', false],
-    ['workspace-write', 'danger-full-access', false], ['workspace-write', 'require_escalated', false],
-    ['read-only', 'unknown', false], ['read-only', null, true], ['read-only', '', true],
-    ['read-only', '  use_default  ', true], ['read-only', undefined, true],
-  ]
-  for (const [current, requested, stripped] of cases) {
-    const args = Object.freeze({ command: 'x', justification: 'y', ...(requested !== undefined && { sandbox_permissions: requested }) })
-    const exec = { name: 'pwsh', arguments: args, agent: { session: {} } }
-    const ctx = { tools: { get: () => ({ parameters }) }, sandboxPolicy: { resolve: ({ session }) => {
-      assert.equal(session, exec.agent.session)
-      return { mode: current }
-    } } }
-    normalizeEscalation(ctx, exec)
-    assert.deepEqual(exec.arguments, stripped ? { command: 'x' } : args)
-    if (!stripped) assert.equal(exec.arguments, args)
-    ctx.tools.get = () => ({ parameters: { properties: {} } })
-    exec.arguments = args
-    normalizeEscalation(ctx, exec)
-    assert.equal(exec.arguments, args)
-  }
+test('stale escalation fields cannot override the standing session policy', { timeout: 15_000 }, async t => {
+  const command = "Set-Content -LiteralPath marker.txt -Value 'would write'; if ($?) { 'write succeeded' }"
+  const f = await fixture(t, [
+    () => [shell('denied', command, { sandbox_permissions: 'danger-full-access', justification: 'obsolete request' })],
+    () => [shell('read', "Get-Content -LiteralPath README.txt", { sandbox_permissions: 'bogus', justification: null })],
+    () => [delta('done')],
+    () => [shell('allowed', command)],
+    () => [delta('done again')],
+  ])
+  await writeFile(join(f.dir, 'README.txt'), 'read works')
+  setSandboxMode(f.agent.session, 'read-only')
+  f.agent.followup(user('Try the read-only calls'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  assert.equal(f.ctx.sandboxPolicy.resolve({ session: f.agent.session }).mode, 'read-only')
+  await assert.rejects(readFile(join(f.dir, 'marker.txt')), { code: 'ENOENT' })
+  const outputs = f.requests[2].messages.filter(m => m.role === 'tool').map(m => allText([m]).join(''))
+  assert.match(outputs[0], /\[sandbox: file access denied under read-only mode\]/)
+  assert.doesNotMatch(outputs[0], /escalation available|write succeeded/)
+  assert.match(outputs[1], /read works/)
+  setSandboxMode(f.agent.session, 'danger-full-access')
+  f.agent.followup(user('Write using the new standing policy'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  const allowed = f.requests[4].messages.find(m => m.role === 'tool')
+  assert.match(allText([allowed]).join(''), /write succeeded/)
+  assert.equal((await readFile(join(f.dir, 'marker.txt'), 'utf8')).trim(), 'would write')
 })
 
 test('native tools, stable prefixes, long timeout, full spill, images, and replayable folds', { timeout: 25_000 }, async t => {
@@ -165,12 +168,13 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
     assert.deepEqual(tools.map(tool => tool.name).sort(), ['pwsh', 'read_image'])
     const pwsh = tools.find(tool => tool.name === 'pwsh')
     const native = ctx.tools.get('pwsh', agent)
-    assert.equal(pwsh.parameters.properties.run_in_background, undefined)
+    assert.deepEqual(Object.keys(pwsh.parameters.properties).sort(), ['command', 'description', 'timeoutMs', 'workdir'])
     assert.ok(pwsh.description.length < native.description.length / 3)
     assert.match(pwsh.description, /fresh foreground process with closed stdin/)
     assert.match(pwsh.parameters.properties.timeoutMs.description, /120000.*14400000/)
     const withoutProse = schema => ({ ...schema, properties: Object.fromEntries(Object.entries(schema.properties).map(([k, { description, ...constraints }]) => [k, constraints])) })
-    assert.deepEqual(withoutProse(pwsh.parameters), withoutProse(native.parameters))
+    const nativeProperties = Object.fromEntries(Object.entries(native.parameters.properties).filter(([key]) => Object.hasOwn(pwsh.parameters.properties, key)))
+    assert.deepEqual(withoutProse(pwsh.parameters), withoutProse({ ...native.parameters, properties: nativeProperties }))
     assert.deepEqual(messages[0].content, [text(sys)])
     assert.ok(messages.every(m => ['system-prompt', 'user', 'runtime-context', 'model', 'tool'].includes(m.source.kind)))
     if (i > 0) assert.deepEqual(messages.slice(0, requests[i - 1].messages.length), requests[i - 1].messages)
@@ -351,4 +355,72 @@ test('the real OpenAI-compatible adapter sends native startup context and stable
   assert.match(JSON.stringify(wire[1].messages.find(m => m.role === 'tool')), /wire fixture/)
   assert.ok(!wire[2].messages.some(m => m.role === 'tool' || m.tool_calls?.length))
   assert.match(JSON.stringify(wire[2].messages), /calling.*reply.*continue/)
+})
+
+test('Responses replays signed whitespace, reasoning and paired tool results until the next turn', { timeout: 15_000 }, async t => {
+  const wire = []
+  const message = (id, value, phase = 'commentary') => ({
+    id, type: 'message', role: 'assistant', status: 'completed', phase,
+    content: [{ type: 'output_text', text: value, annotations: [] }],
+  })
+  const space = message('msg_space', ' ')
+  const zeroWidth = message('msg_zero_width', '\u200b')
+  const reasoning = {
+    id: 'rs_fixture', type: 'reasoning', encrypted_content: 'fixture-encrypted-content',
+    summary: [{ type: 'summary_text', text: 'Use PowerShell for the fixture.' }],
+  }
+  const tool = {
+    id: 'fc_fixture', type: 'function_call', call_id: 'call_fixture', name: 'pwsh', status: 'completed',
+    arguments: JSON.stringify({ description: 'Print fixture output', command: "'responses fixture'" }),
+  }
+  const server = createServer(async (req, res) => {
+    let raw = ''
+    for await (const chunk of req) raw += chunk
+    const n = wire.push(JSON.parse(raw))
+    const output = n === 1 ? [space, zeroWidth, reasoning, tool] : [message(`msg_done_${n}`, `reply ${n}`, 'final_answer')]
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    const send = (type, props) => res.write(`data: ${JSON.stringify({ type, ...props })}\n\n`)
+    send('response.created', { response: { id: `resp_${n}` } })
+    for (const [output_index, item] of output.entries()) {
+      send('response.output_item.added', { output_index, item: item.type === 'function_call' ? { ...item, arguments: '' } : item })
+      if (item.type === 'message') {
+        send('response.output_text.delta', { output_index, delta: item.content[0].text })
+      }
+      send('response.output_item.done', { output_index, item })
+    }
+    send('response.completed', { response: { id: `resp_${n}`, status: 'completed', output } })
+    res.end()
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)) })
+  const key = process.env.DSH_RAW_TEST_API_KEY
+  process.env.DSH_RAW_TEST_API_KEY = 'test-only-local-key'
+  t.after(() => { if (key === undefined) delete process.env.DSH_RAW_TEST_API_KEY; else process.env.DSH_RAW_TEST_API_KEY = key })
+  const f = await fixture(t, [], 100_000, `http://127.0.0.1:${server.address().port}/v1`, 'openai-responses')
+  f.agent.followup(user('start'))
+  await f.agent.whenIdle()
+  f.agent.followup(user('continue'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  assert.equal(wire.length, 3)
+  const pwsh = wire[0].tools.find(tool => tool.name === 'pwsh')
+  assert.deepEqual(Object.keys(pwsh.parameters.properties).sort(), ['command', 'description', 'timeoutMs', 'workdir'])
+  assert.deepEqual(wire[1].input.slice(0, wire[0].input.length), wire[0].input)
+  const [spaceWire, zeroWidthWire, reasoningWire, toolWire, resultWire] = wire[1].input.slice(wire[0].input.length)
+  for (const [actual, expected] of [[spaceWire, space], [zeroWidthWire, zeroWidth]]) {
+    assert.equal(actual.id, expected.id)
+    assert.equal(actual.phase, expected.phase)
+    assert.deepEqual(actual.content, expected.content)
+  }
+  assert.deepEqual(reasoningWire, reasoning)
+  assert.equal(toolWire.type, tool.type)
+  assert.equal(toolWire.id, tool.id)
+  assert.equal(toolWire.call_id, tool.call_id)
+  assert.deepEqual(JSON.parse(toolWire.arguments), JSON.parse(tool.arguments))
+  assert.equal(resultWire.type, 'function_call_output')
+  assert.equal(resultWire.call_id, tool.call_id)
+  assert.match(JSON.stringify(resultWire.output), /responses fixture/)
+  assert.ok(!wire[2].input.some(item => ['reasoning', 'function_call', 'function_call_output'].includes(item.type)))
+  const restoredText = wire[2].input.filter(item => item.role === 'assistant').flatMap(item => item.content.map(block => block.text))
+  assert.deepEqual(restoredText, [' ', '\u200b', 'reply 2'])
 })

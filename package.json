@@ -1,6 +1,6 @@
 {
   "name": "dsh-raw-mode",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "A Windows DeepSeek Harness preset with native tools and local history archives",
   "type": "module",
   "main": "./index.js",
