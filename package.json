@@ -1,6 +1,6 @@
 {
-  "name": "@local/dsh-raw-mode",
-  "version": "0.1.0",
+  "name": "dsh-raw-mode",
+  "version": "0.1.1",
   "description": "A Windows DeepSeek Harness preset with native tools and local history archives",
   "type": "module",
   "main": "./index.js",
@@ -18,6 +18,10 @@
   ],
   "scripts": {
     "test": "node --test"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   },
   "engines": {
     "dsh": "0.2.2-rc.5"
@@ -41,13 +45,16 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml",
-      "platforms": ["win32"]
+      "platforms": [
+        "win32"
+      ]
     }
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.1.0",
     "@deepseek-ai/cordis-plugin-group": "1.1.0",
     "@deepseek-ai/cordis-plugin-loader": "1.1.0",
+    "@deepseek-ai/dsh-agent-instructions": "0.2.2-rc.5",
     "@deepseek-ai/dsh-agent-loop-testkit": "0.2.2-rc.5",
     "@deepseek-ai/dsh-agent-preset": "0.2.2-rc.5",
     "@deepseek-ai/dsh-agent-preset-registry": "0.2.2-rc.5",

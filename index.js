@@ -16,6 +16,27 @@ const TOOLS = new Set(['pwsh', 'read_image'])
 const MODES = ['read-only', 'workspace-write', 'danger-full-access']
 const PREVIEW = 12 * 1024
 const human = message => message?.source?.kind === 'user'
+const nativeContext = message => message.source.kind === 'agent-instructions' || message.source.kind === 'runtime-context'
+const admitted = message => human(message) || nativeContext(message)
+
+const pwshDescription = 'Run PowerShell 7 in a fresh foreground process with closed stdin. Returns stdout/stderr and a file path for spilled output. Verify absolute targets before moving or deleting. Do not bypass sandbox denials.'
+
+function describePwsh(schema, config) {
+  const max = config.maxTimeoutMs.get()
+  const descriptions = {
+    description: 'Brief action for the UI (5–10 words).',
+    command: 'PowerShell code to execute.',
+    timeoutMs: `Deadline in milliseconds. Defaults to ${Math.min(config.timeoutMs.get(), max)}; capped at ${max}. Kills the command on expiry.`,
+    workdir: 'Use instead of cd. Defaults to the session directory; relative paths resolve there.',
+    sandbox_permissions: 'One-shot approval request for a blocked command. Omit unless retrying that exact command with wider access.',
+    justification: 'Required with sandbox_permissions. Explain the need in the user’s language.',
+  }
+  const { parameters } = schema
+  const properties = Object.fromEntries(Object.entries(parameters.properties).map(([name, parameter]) => [
+    name, Object.hasOwn(descriptions, name) ? { ...parameter, description: descriptions[name] } : parameter,
+  ]))
+  return { ...schema, description: pwshDescription, parameters: { ...parameters, properties } }
+}
 // Also remove escape introducers left behind when a preview cuts through an ANSI sequence.
 const plain = text => stripVTControlCharacters(text).replace(/[\x1b\x90\x98\x9b-\x9f]/g, '')
 
@@ -50,7 +71,7 @@ export async function preview(output) {
 }
 
 function retained(message) {
-  if (!message || message.role === 'system' || message.source.kind === MARKER) return message
+  if (!message || message.role === 'system' || nativeContext(message) || message.source.kind === MARKER) return message
   if (!human(message) && message.role !== 'assistant') return null
   const content = message.content.filter(block => block.type === 'text' || (human(message) && block.type === 'file'))
   if (!content.length) return null
@@ -192,7 +213,7 @@ export async function fold(ctx, { agent: { session }, signal, modelSelection }, 
 }
 
 export default class RawMode extends SandboxPwshExecutor {
-  static inject = [...SandboxPwshExecutor.inject, 'sessions', 'tools', 'systemPrompt', 'llm', 'tokenMeter']
+  static inject = [...SandboxPwshExecutor.inject, 'sessions', 'tools', 'llm', 'tokenMeter']
   #stop = new AbortController()
   #running = new Set()
 
@@ -207,15 +228,19 @@ export default class RawMode extends SandboxPwshExecutor {
     ctx.tools.restrict([...TOOLS].every(name => inherited.includes(name))
       ? { allow: [...TOOLS] } : { deny: inherited.filter(name => !TOOLS.has(name)) })
     ctx.tools.setExecutor(new class extends NativeToolExecutor {
-      describe(tools) { return super.describe(tools.filter(tool => TOOLS.has(tool.name))) }
+      describe(tools) {
+        const input = super.describe(tools.filter(tool => TOOLS.has(tool.name)))
+        return { ...input, schemas: input.schemas.map(schema => schema.name === 'pwsh' ? describePwsh(schema, config) : schema) }
+      }
     }(ctx))
     ctx.tools.guard(exec => TOOLS.has(exec.name) ? undefined : 'Tool unavailable in Raw Mode')
-    ctx.systemPrompt.context({ name: 'working-directory:current', order: 0, text: '' })
-    // Raw mode owns admission: other pre-step listeners may inject noise or compact the surface.
-    ctx.on('agent/pre-step', async payload => {
-      const messages = payload.messages.filter(human)
-      const changed = await fold(ctx, payload, messages.length > 0)
-      return { kind: 'enter', messages, ...(changed && { startsRequestSeries: true }) }
+    // Let DSH load instructions and project runtime context. Drop unrelated injected messages.
+    ctx.on('agent/pre-step', async (payload, next) => {
+      const decision = await next()
+      if (decision.kind !== 'enter') return decision
+      const messages = decision.messages.filter(admitted)
+      const changed = await fold(ctx, payload, messages.some(human))
+      return { ...decision, messages, ...(changed && { startsRequestSeries: true }) }
     }, { prepend: true })
     ctx.on('tools/pre-execute', (exec, next) => { normalizeEscalation(ctx, exec); return next() }, { prepend: true })
     // Returning the native value explicitly also makes outer save-token middleware skip rewriting it.

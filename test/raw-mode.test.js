@@ -36,12 +36,14 @@ const shell = (id, command, args) => call(id, 'pwsh', { description: 'Run isolat
 async function fixture(t, steps, window = 100_000, endpoint) {
   const ctx = new Context({ baseUrl })
   const dir = await mkdtemp(join(tmpdir(), 'dsh-raw-test-'))
-  const profile = process.env.DSH_PROFILE_DIR
-  process.env.DSH_PROFILE_DIR = dir
+  const environment = { DSH_PROFILE_DIR: process.env.DSH_PROFILE_DIR, DSH_HOME: process.env.DSH_HOME, DSH_AGENTS_HOME: process.env.DSH_AGENTS_HOME }
+  Object.assign(process.env, { DSH_PROFILE_DIR: dir, DSH_HOME: join(dir, 'dsh-home'), DSH_AGENTS_HOME: join(dir, 'agents-home') })
   t.after(async () => {
     try { await ctx.fiber.dispose() } finally {
-      if (profile === undefined) delete process.env.DSH_PROFILE_DIR
-      else process.env.DSH_PROFILE_DIR = profile
+      for (const [key, value] of Object.entries(environment)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
       await rm(dir, { recursive: true, force: true })
     }
   })
@@ -62,7 +64,10 @@ async function fixture(t, steps, window = 100_000, endpoint) {
   const requests = [], errors = []
   let unrelated = 0
   ctx.tools.register(defineTool({ name: 'unrelated', description: 'Must not be used', parameters: {}, output: { schema: { type: 'string' }, render: (_args, value) => [text(value)] }, execute() { unrelated++; return 'unreachable' } }))
-  ctx.on('agent/pre-step', async (payload, next) => ({ ...await next(), messages: [...payload.messages, createUserMessage({ source: { kind: 'repeat-tool-reminder' }, content: [text('NOISE')] })] }))
+  ctx.on('agent/pre-step', async (_payload, next) => {
+    const decision = await next()
+    return decision.kind === 'enter' ? { ...decision, messages: [...decision.messages, createUserMessage({ source: { kind: 'repeat-tool-reminder' }, content: [text('NOISE')] })] } : decision
+  })
   ctx.on('tools/post-execute', async (_exec, result, next) => {
     const decision = await next()
     return decision.kind !== 'accept' || Object.hasOwn(decision, 'value') ? decision : { kind: 'accept', content: [text('REWRITTEN')] }
@@ -158,9 +163,16 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   for (let i = 0; i < 5; i++) {
     const { messages, tools } = requests[i]
     assert.deepEqual(tools.map(tool => tool.name).sort(), ['pwsh', 'read_image'])
-    assert.equal(tools.find(tool => tool.name === 'pwsh').parameters.properties.run_in_background, undefined)
+    const pwsh = tools.find(tool => tool.name === 'pwsh')
+    const native = ctx.tools.get('pwsh', agent)
+    assert.equal(pwsh.parameters.properties.run_in_background, undefined)
+    assert.ok(pwsh.description.length < native.description.length / 3)
+    assert.match(pwsh.description, /fresh foreground process with closed stdin/)
+    assert.match(pwsh.parameters.properties.timeoutMs.description, /120000.*14400000/)
+    const withoutProse = schema => ({ ...schema, properties: Object.fromEntries(Object.entries(schema.properties).map(([k, { description, ...constraints }]) => [k, constraints])) })
+    assert.deepEqual(withoutProse(pwsh.parameters), withoutProse(native.parameters))
     assert.deepEqual(messages[0].content, [text(sys)])
-    assert.ok(messages.every(m => ['system-prompt', 'user', 'model', 'tool'].includes(m.source.kind)))
+    assert.ok(messages.every(m => ['system-prompt', 'user', 'runtime-context', 'model', 'tool'].includes(m.source.kind)))
     if (i > 0) assert.deepEqual(messages.slice(0, requests[i - 1].messages.length), requests[i - 1].messages)
   }
   assert.equal(f.unrelated(), 0)
@@ -174,7 +186,7 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   agent.followup(user('第二条'))
   await agent.whenIdle()
   assert.deepEqual(errors, [])
-  assert.deepEqual(allText(requests[5].messages).filter(s => !s.startsWith('[Earlier')), [sys, '第一条 原样  ', '开始', '中间', '看图', '完成', '最终回复', '第二条'])
+  assert.deepEqual(allText(requests[5].messages.filter(m => m.source.kind !== 'runtime-context')).filter(s => !s.startsWith('[Earlier')), [sys, '第一条 原样  ', '开始', '中间', '看图', '完成', '最终回复', '第二条'])
   assert.ok(!blocks(requests[5].messages).some(block => ['tool-call', 'reasoning', 'image'].includes(block.type)))
   const history = await logged(dir)
   assert.ok(history.some(e => e.type === 'tool/call' && e.data.callId === 'one' && JSON.parse(e.data.arguments).sandbox_permissions === 'require_escalated'))
@@ -277,7 +289,25 @@ test('cold session replay deduplicates archive lines and repairs a torn append',
   assert.equal(allText(f.requests[4].messages).filter(s => s.startsWith('[Earlier')).length, 1)
 })
 
-test('the real OpenAI-compatible adapter sends stable prefixes and no dangling tool roles', { timeout: 15_000 }, async t => {
+test('one model step can batch native pwsh calls, but DSH runs them in order', { timeout: 15_000 }, async t => {
+  const f = await fixture(t, [() => [
+    shell('first', "Start-Sleep -Milliseconds 400; Set-Content -LiteralPath batch.txt -Value 'first'; 'first done'"),
+    call('second', 'pwsh', { description: 'Read and update the batch marker', command: "(Get-Content -LiteralPath batch.txt) + ' then second'; Set-Content -LiteralPath batch.txt -Value 'second'" }, 2),
+    call('third', 'pwsh', { description: 'Read the final batch marker', command: "(Get-Content -LiteralPath batch.txt) + ' then third'" }, 3),
+  ], () => [delta('done')]])
+  assert.equal(f.ctx.agentLoop.config.maxParallelToolCalls.get(), 10)
+  assert.equal(f.ctx.tools.get('pwsh', f.agent).isConcurrencySafe, undefined)
+  f.agent.followup(user('Run the batch'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  assert.equal(f.requests.length, 2)
+  const results = f.requests[1].messages.filter(m => m.role === 'tool')
+  assert.deepEqual(results.map(m => m.toolCallId), ['first', 'second', 'third'])
+  assert.match(allText([results[1]]).join(''), /first then second/)
+  assert.match(allText([results[2]]).join(''), /second then third/)
+})
+
+test('the real OpenAI-compatible adapter sends native startup context and stable prefixes', { timeout: 15_000 }, async t => {
   const wire = []
   const server = createServer(async (req, res) => {
     let raw = ''
@@ -299,6 +329,7 @@ test('the real OpenAI-compatible adapter sends stable prefixes and no dangling t
   process.env.DSH_RAW_TEST_API_KEY = 'test-only-local-key'
   t.after(() => { if (key === undefined) delete process.env.DSH_RAW_TEST_API_KEY; else process.env.DSH_RAW_TEST_API_KEY = key })
   const f = await fixture(t, [], 100_000, `http://127.0.0.1:${server.address().port}/v1`)
+  await writeFile(join(f.dir, 'AGENTS.md'), 'Native workspace rule: preserve the startup fixture.')
   f.agent.followup(user('start'))
   await f.agent.whenIdle()
   f.agent.followup(user('continue'))
@@ -306,6 +337,16 @@ test('the real OpenAI-compatible adapter sends stable prefixes and no dangling t
   assert.deepEqual(f.errors, [])
   assert.equal(wire.length, 3)
   assert.deepEqual(wire[0].tools.map(tool => tool.function.name).sort(), ['pwsh', 'read_image'])
+  const initial = JSON.stringify(wire[0].messages)
+  const afterFold = JSON.stringify(wire[2].messages)
+  for (const payload of [initial, afterFold]) {
+    assert.match(payload, /Native workspace rule: preserve the startup fixture\./)
+    assert.equal(payload.match(/Native workspace rule:/g).length, 1)
+    assert.equal(payload.match(/The following information describes your current session:/g)?.length, 1)
+    const cwd = JSON.stringify(`Current working directory: ${JSON.stringify(f.dir)}.`).slice(1, -1)
+    assert.ok(payload.includes(cwd), payload)
+    assert.doesNotMatch(payload, /NOISE/)
+  }
   assert.deepEqual(wire[1].messages.slice(0, wire[0].messages.length), wire[0].messages)
   assert.match(JSON.stringify(wire[1].messages.find(m => m.role === 'tool')), /wire fixture/)
   assert.ok(!wire[2].messages.some(m => m.role === 'tool' || m.tool_calls?.length))
