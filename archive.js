@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto'
 import { constants } from 'node:fs'
 import { mkdir, open } from 'node:fs/promises'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 const cursors = new WeakMap()
@@ -72,17 +71,17 @@ async function recoverArchive(file) {
   return { last: -1, position: 0 }
 }
 
-export async function archive(ctx, session, through) {
-  const profile = ctx.get('profileContext')?.dir || process.env.DSH_PROFILE_DIR || process.env.DSH_HOME || join(homedir(), '.dsh')
-  const dir = join(profile, 'raw-mode', 'archive')
+export async function archive(workdir, session, through) {
+  const dir = join(workdir, '.archived_context')
   const path = join(dir, `${createHash('sha256').update(session.id).digest('hex')}.log`)
-  const cached = cursors.get(session)
+  const previous = cursors.get(session)
+  const cached = previous?.path === path ? previous : undefined
   const entries = []
   for (let seq = (cached?.last ?? -1) + 1; seq <= through; seq++) {
     const record = renderRecord(session.eventAt(seq))
     if (record) entries.push({ seq, record })
   }
-  if (!entries.length) return undefined
+  if (!entries.length) return cached?.path
   await mkdir(dir, { recursive: true, mode: 0o700 })
   // Windows append-only descriptors cannot truncate a torn write. The session driver is the only writer.
   const file = await open(path, constants.O_RDWR | constants.O_CREAT, 0o600)
@@ -100,7 +99,7 @@ export async function archive(ctx, session, through) {
       }
     }
     await file.sync()
-    cursors.set(session, { last: Math.max(recovered.last, through), position })
+    cursors.set(session, { path, last: Math.max(recovered.last, through), position })
     return path
   } finally { await file.close() }
 }

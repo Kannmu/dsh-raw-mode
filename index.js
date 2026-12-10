@@ -79,14 +79,21 @@ const original = event => event.data.message ?? event.data
 export const projection = {
   type: RECORD,
   project(event, { nodes, events, baseSeq, messages }) {
-    const { through } = event.data
+    const { through, noticeSeq } = event.data
     if (!Number.isSafeInteger(through) || through < 0 || through >= event.seq) throw new Error('Invalid raw-mode archive boundary')
+    if (noticeSeq !== undefined && (!Number.isSafeInteger(noticeSeq) || noticeSeq < 0 || noticeSeq >= event.seq)) {
+      throw new Error('Invalid raw-mode archive notice sequence')
+    }
     const edits = new Map()
     for (const seq of nodes) {
-      if (seq > through) continue
+      if (seq > through && (noticeSeq === undefined || seq >= noticeSeq)) continue
       const message = messages.has(seq) ? messages.get(seq) : original(events[seq - baseSeq])
-      const text = retained(message)
-      if (text !== message) edits.set(seq, text)
+      if (noticeSeq !== undefined && seq < noticeSeq && message?.source.kind === MARKER) {
+        edits.set(seq, null)
+      } else if (seq <= through) {
+        const text = retained(message)
+        if (text !== message) edits.set(seq, text)
+      }
     }
     return edits
   },
@@ -147,21 +154,32 @@ export async function fold(ctx, { agent: { session }, signal, modelSelection }, 
     if (projectedTokens(ctx, messages, provider, model, header) + reserve < window * 0.75) return false
   }
   const through = (newInput ? session.seq : keepAfter(session, nodes)) - 1
-  if (!nodes.some(([seq, message]) => seq <= through && retained(message) !== message)) return false
-  const path = await archive(ctx, session, through)
+  const shouldFold = nodes.some(([seq, message]) => seq <= through && retained(message) !== message)
+  // On a new turn, rebuild in the current workspace even if a previous version already folded everything.
+  if (!shouldFold && !newInput) return false
+  const path = await archive(ctx.workingDirectory.get(session), session, through)
   signal.throwIfAborted()
-  const notice = `[Earlier tool calls and outputs archived to: ${path}]`
-  if (path && !nodes.some(([, message]) => message?.source.kind === MARKER && message.content[0]?.text === notice)) {
-    session.append('user/message', createUserMessage({
-      source: { kind: MARKER }, content: [{ type: 'text', text: notice }],
-    }), { surfaceOp: 'append' })
+  let noticeSeq
+  if (path) {
+    const notice = `[Earlier tool calls and outputs archived to: ${path}]`
+    const notices = nodes.filter(([, message]) => message?.source.kind === MARKER)
+    const current = notices.at(-1)
+    if (current?.[1].content[0]?.text !== notice) {
+      noticeSeq = session.append('user/message', createUserMessage({
+        source: { kind: MARKER }, content: [{ type: 'text', text: notice }],
+      }), { surfaceOp: 'append' }).seq
+    } else if (notices.length > 1) {
+      // Recover if the notice was committed but its projection record was not.
+      noticeSeq = current[0]
+    }
   }
-  appendPluginRecord(session, RECORD, { through })
+  if (!shouldFold && noticeSeq === undefined) return false
+  appendPluginRecord(session, RECORD, { through, ...(noticeSeq !== undefined && { noticeSeq }) })
   return true
 }
 
 export default class RawMode extends SandboxPwshExecutor {
-  static inject = [...SandboxPwshExecutor.inject, 'sessions', 'tools', 'llm', 'tokenMeter']
+  static inject = [...SandboxPwshExecutor.inject, 'sessions', 'tools', 'llm', 'tokenMeter', 'workingDirectory']
   #stop = new AbortController()
   #running = new Set()
 

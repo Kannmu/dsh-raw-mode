@@ -15,7 +15,7 @@
                 You are running in Windows with PowerShell 7.
                 Available tools: `pwsh` (supports custom timeout) and `read_image`.
                 On each new user message, past tool calls and tool outputs are archived to a local log file to keep context clean, while all user messages and your text responses remain in history. If you need earlier tool outputs, read or search the archived log file via `pwsh`.
-                Reply without calling a tool when you are done or need user input.
+                Carry the user's request through to a complete, verified result; make reasonable assumptions for routine choices and keep working rather than stopping at a plan, partial fix, or minor obstacle. Only reply without calling a tool when the requested work is genuinely finished, or when blocked by a hard constraint or irreversible decision only the user can resolve.
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
             config:

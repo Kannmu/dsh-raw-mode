@@ -38,7 +38,8 @@ async function fixture(t, steps, window = 100_000, endpoint, api = 'openai-compl
   const ctx = new Context({ baseUrl })
   const dir = await mkdtemp(join(tmpdir(), 'dsh-raw-test-'))
   const environment = { DSH_PROFILE_DIR: process.env.DSH_PROFILE_DIR, DSH_HOME: process.env.DSH_HOME, DSH_AGENTS_HOME: process.env.DSH_AGENTS_HOME }
-  Object.assign(process.env, { DSH_PROFILE_DIR: dir, DSH_HOME: join(dir, 'dsh-home'), DSH_AGENTS_HOME: join(dir, 'agents-home') })
+  const profile = join(dir, 'profile')
+  Object.assign(process.env, { DSH_PROFILE_DIR: profile, DSH_HOME: join(dir, 'dsh-home'), DSH_AGENTS_HOME: join(dir, 'agents-home') })
   t.after(async () => {
     try { await ctx.fiber.dispose() } finally {
       for (const [key, value] of Object.entries(environment)) {
@@ -100,11 +101,11 @@ async function fixture(t, steps, window = 100_000, endpoint, api = 'openai-compl
     },
   })
   const handle = await start()
-  return { ctx, dir, agent: handle.agent, handle, start, requests, errors, unrelated: () => unrelated }
+  return { ctx, dir, profile, agent: handle.agent, handle, start, requests, errors, unrelated: () => unrelated }
 }
 
 async function archivePath(dir) {
-  const archiveDir = join(dir, 'raw-mode', 'archive')
+  const archiveDir = join(dir, '.archived_context')
   const files = await readdir(archiveDir)
   const [file] = files.filter(file => file.endsWith('.log'))
   assert.ok(file, 'expected a multiline archive')
@@ -312,16 +313,15 @@ test('cold session replay deduplicates archive lines and repairs a torn append',
   assert.equal(allText(f.requests[4].messages).filter(s => s.startsWith('[Earlier')).length, 1)
 })
 
-test('an old JSONL archive stays readable when its session starts a multiline archive', { timeout: 20_000 }, async t => {
+test('a resumed legacy session rebuilds its archive before any new tool call', { timeout: 20_000 }, async t => {
   const f = await fixture(t, [
     () => [delta('before'), shell('legacy', "'legacy output'")], () => [delta('first answer')],
-    () => [delta('middle'), shell('new', "'new output'")], () => [delta('second answer')],
-    () => [delta('third answer')],
+    () => [delta('second answer')],
   ])
   f.agent.followup(user('one'))
   await f.agent.whenIdle()
   const { session } = f.agent
-  const dir = join(f.dir, 'raw-mode', 'archive')
+  const dir = join(f.profile, 'raw-mode', 'archive')
   const basename = createHash('sha256').update(session.id).digest('hex')
   const legacy = join(dir, `${basename}.jsonl`)
   const contents = session.snapshotEvents().filter(event => event.type === 'tool/call' || event.type === 'tool/result')
@@ -338,15 +338,45 @@ test('an old JSONL archive stays readable when its session starts a multiline ar
   const restored = await f.start(seed)
   restored.agent.followup(user('two'))
   await restored.agent.whenIdle()
-  assert.ok(!blocks(f.requests[2].messages).some(block => block.type === 'tool-call'))
-  restored.agent.followup(user('three'))
-  await restored.agent.whenIdle()
   assert.deepEqual(f.errors, [])
+  assert.ok(!blocks(f.requests[2].messages).some(block => block.type === 'tool-call'))
   assert.equal(await readFile(legacy, 'utf8'), contents)
-  assert.deepEqual((await logged(f.dir)).filter(e => e.type === 'tool/result').map(e => e.callId), ['legacy', 'new'])
-  const notices = allText(f.requests[4].messages).filter(line => line.startsWith('[Earlier'))
-  assert.ok(notices.some(line => line.endsWith('.jsonl]')))
-  assert.ok(notices.some(line => line.endsWith('.log]')))
+  assert.deepEqual((await logged(f.dir)).filter(e => e.type === 'tool/result').map(e => e.callId), ['legacy'])
+  const notices = allText(f.requests[2].messages.filter(m => m.source.kind === 'raw-mode-archive'))
+  const path = await archivePath(f.dir)
+  assert.deepEqual(notices, [`[Earlier tool calls and outputs archived to: ${path}]`])
+  const replay = f.ctx.sessions.prepare('migrated-replay', { seed: restored.agent.session.snapshotEvents() })
+  assert.deepEqual(allText(replay.deriveMessages().filter(m => m.source.kind === 'raw-mode-archive')), notices)
+})
+
+test('archives follow the session workdir across workspace changes', { timeout: 20_000 }, async t => {
+  const f = await fixture(t, [
+    () => [shell('initial', "'from a command subdirectory'", { workdir: 'command-dir' })], () => [delta('first answer')],
+    () => [shell('moved', "'from the new workspace'")], () => [delta('second answer')],
+    () => [delta('third answer')],
+  ])
+  const commandDir = join(f.dir, 'command-dir')
+  const nextWorkspace = join(f.dir, 'another workspace')
+  await mkdir(commandDir)
+  await mkdir(nextWorkspace)
+  f.agent.followup(user('one'))
+  await f.agent.whenIdle()
+  f.agent.followup(user('two'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  const original = await logged(f.dir)
+  assert.deepEqual(original.filter(e => e.type === 'tool/result').map(e => e.callId), ['initial'])
+  await assert.rejects(readdir(join(commandDir, '.archived_context')), { code: 'ENOENT' })
+  await assert.rejects(readdir(join(f.profile, 'raw-mode', 'archive')), { code: 'ENOENT' })
+  await f.ctx.workingDirectory.set(f.agent, nextWorkspace)
+  f.agent.followup(user('three'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  assert.deepEqual(await logged(f.dir), original)
+  assert.deepEqual((await logged(nextWorkspace)).filter(e => e.type === 'tool/result').map(e => e.callId), ['initial', 'moved'])
+  const path = await archivePath(nextWorkspace)
+  assert.deepEqual(allText(f.requests[4].messages.filter(m => m.source.kind === 'raw-mode-archive')),
+    [`[Earlier tool calls and outputs archived to: ${path}]`])
 })
 
 test('one model step can batch native pwsh calls, but DSH runs them in order', { timeout: 15_000 }, async t => {
