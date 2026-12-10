@@ -4,15 +4,15 @@ Windows agent preset `raw-mode` (`dsh-raw-mode`). Designed for **DSH 0.2.2-rc.5 
 
 ## Install
 
-In DSH, open **Settings → Plugins** and install the bundle by npm package name (`dsh-raw-mode`, using `https://registry.npmjs.org/`), or install the [v0.1.4 release archive](https://github.com/Kannmu/dsh-raw-mode/releases/download/v0.1.4/dsh-raw-mode-0.1.4.tgz). Select **Raw Mode** in a **new session** before sending the first message. If the plugin manager reports that activation requires a reload, restart DSH first. `read_image` is available for models that declare image input support.
+In DSH, open **Settings → Plugins** and install the bundle by npm package name (`dsh-raw-mode`, using `https://registry.npmjs.org/`), or install the [v0.1.5 release archive](https://github.com/Kannmu/dsh-raw-mode/releases/download/v0.1.5/dsh-raw-mode-0.1.5.tgz). Select **Raw Mode** in a **new session** before sending the first message. If the plugin manager reports that activation requires a reload, restart DSH first. `read_image` is available for models that declare image input support.
 
 **Upgrading from v0.1.0:** Disable the old `@local/dsh-raw-mode` bundle before enabling `dsh-raw-mode`; both declare the same preset ID. Do not remove its package while an old Raw Mode session is open.
 
-For Git installs, copy the full commit SHA for `v0.1.4` from the [release](https://github.com/Kannmu/dsh-raw-mode/releases/tag/v0.1.4) and use `git+https://github.com/Kannmu/dsh-raw-mode.git#<commit>` as the install source.
+For Git installs, copy the full commit SHA for `v0.1.5` from the [release](https://github.com/Kannmu/dsh-raw-mode/releases/tag/v0.1.5) and use `git+https://github.com/Kannmu/dsh-raw-mode.git#<commit>` as the install source.
 
 ## Behavior
 
-- The preset presents `pwsh` and `read_image` to the model. `pwsh` accepts `description` and `command`, with optional `timeoutMs` and `workdir`. It uses the session's standing sandbox policy and ignores obsolete escalation arguments. Each command runs in the foreground with a 120-second default deadline and a 4-hour cap for explicit `timeoutMs`. DSH manages the working directory and subprocess tree.
+- The preset presents `pwsh` and `read_image` to the model. `pwsh` accepts `description` and `command`, with optional `timeoutMs` and `workdir`. It uses the session's standing sandbox policy and ignores obsolete escalation arguments. Each command runs in the foreground with a 120-second default deadline and a 4-hour cap for explicit `timeoutMs`. DSH manages the working directory and subprocess tree, and hides the tool console. `Start-Process` reuses the shell console by default. Explicit window styles and shell verbs keep their native behavior. Use `ProcessStartInfo` with `UseShellExecute = $false` and `CreateNoWindow = $true` when a child needs to run without a console.
 - The first model request includes workspace instructions (such as `AGENTS.md`) and a runtime-context snapshot from DSH's native loaders. Raw Mode retains these messages when folding tool history.
 - One model step can submit several tool calls. DSH's native scheduler defaults to a limit of 10 concurrently running calls for tools that opt in; native `pwsh` does not opt in, so a batch of PowerShell calls runs in order before the next model request.
 - Each stream spills above 32 KiB. The model gets an ANSI-free UTF-8 head/tail preview and the native spill path; the spill file retains the original bytes and is subject to OS temporary-file cleanup.

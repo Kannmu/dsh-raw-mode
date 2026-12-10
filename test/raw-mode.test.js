@@ -33,6 +33,8 @@ const user = (value, extra = []) => createUserMessage({ content: [text(value), .
 const delta = (value, index = 0) => ({ type: 'text-delta', index, text: value })
 const call = (id, name, args, index = 1) => ({ type: 'block-end', index, block: { type: 'tool-call', id, name, arguments: JSON.stringify(args) } })
 const shell = (id, command, args) => call(id, 'pwsh', { description: 'Run isolated test fixture', command, ...args })
+const consoleProbe = `Add-Type -Name ConsoleProbe -Namespace RawMode -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow();'`
+const encodePwsh = script => Buffer.from(script, 'utf16le').toString('base64')
 
 async function fixture(t, steps, window = 100_000, endpoint, api = 'openai-completions') {
   const ctx = new Context({ baseUrl })
@@ -238,15 +240,41 @@ test('75% pressure uses the projected history through consecutive folds', { time
 })
 
 test('stop cancels native process tree and next input archives the interrupted step', { timeout: 25_000 }, async t => {
-  const command = "$child = Start-Process pwsh -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 30' -PassThru; Set-Content -LiteralPath child.pid -Value $child.Id; Start-Sleep -Seconds 30"
+  const childScript = `
+$ErrorActionPreference = 'Stop'
+${consoleProbe}
+@{
+  pid = $PID
+  consoleAttached = [RawMode.ConsoleProbe]::GetConsoleWindow() -ne [IntPtr]::Zero
+} | ConvertTo-Json -Compress | Set-Content -LiteralPath child.json
+Start-Sleep -Seconds 30
+`
+  const encoded = encodePwsh(childScript)
+  const command = `
+$ErrorActionPreference = 'Stop'
+$start = [System.Diagnostics.ProcessStartInfo]::new()
+$start.FileName = (Get-Process -Id $PID).Path
+$start.Arguments = '-NoLogo -NoProfile -NonInteractive -EncodedCommand ${encoded}'
+$start.WorkingDirectory = (Get-Location).ProviderPath
+$start.UseShellExecute = $false
+$start.CreateNoWindow = $true
+$child = [System.Diagnostics.Process]::Start($start)
+$child.WaitForExit()
+exit $child.ExitCode
+`
   const f = await fixture(t, [() => [delta('before stop'), shell('stop', command)], () => [delta('after restart')]])
   f.agent.followup(user('start'))
-  let pid
-  for (let i = 0; i < 100 && !pid; i++) {
-    pid = Number(await readFile(join(f.dir, 'child.pid'), 'utf8').catch(() => ''))
-    if (!pid) await delay(50)
+  let child
+  for (let i = 0; i < 100 && !child; i++) {
+    try { child = JSON.parse(await readFile(join(f.dir, 'child.json'), 'utf8')) } catch (error) {
+      if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error
+      await delay(50)
+    }
   }
-  assert.ok(pid, JSON.stringify(f.agent.session.deriveMessages()))
+  assert.ok(child?.pid, JSON.stringify(f.agent.session.deriveMessages()))
+  assert.equal(child.consoleAttached, false)
+  const { pid } = child
+  process.kill(pid, 0)
   f.agent.cancel({ kind: 'user' })
   await f.agent.whenIdle()
   assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
@@ -256,6 +284,33 @@ test('stop cancels native process tree and next input archives the interrupted s
   assert.ok(allText(f.requests[1].messages).includes('before stop'))
   assert.ok(!f.requests[1].messages.some(m => m.role === 'tool'))
   assert.ok((await logged(f.dir)).some(e => e.type === 'tool/result' && e.callId === 'stop'))
+})
+
+test('Start-Process defaults to the shell console and accepts explicit window options', { timeout: 15_000 }, async t => {
+  const childScript = `
+$ErrorActionPreference = 'Stop'
+${consoleProbe}
+[RawMode.ConsoleProbe]::GetConsoleWindow().ToInt64()
+`
+  const command = `
+$ErrorActionPreference = 'Stop'
+${consoleProbe}
+$pwsh = (Get-Process -Id $PID).Path
+$parent = [RawMode.ConsoleProbe]::GetConsoleWindow().ToInt64()
+$child = Microsoft.PowerShell.Management\\Start-Process $pwsh -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', '${encodePwsh(childScript)}' -Wait -PassThru -RedirectStandardOutput console.txt
+if ($child.ExitCode -ne 0) { exit $child.ExitCode }
+"parent=$parent child=$(Get-Content -LiteralPath console.txt)"
+Start-Process $pwsh -WindowStyle Hidden -WhatIf
+Start-Process $pwsh -Verb Open -WhatIf
+`
+  const f = await fixture(t, [() => [shell('console', command)], () => [delta('done')]])
+  f.agent.followup(user('check child console'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  const output = allText(f.requests[1].messages.filter(m => m.role === 'tool')).join('')
+  assert.match(output, /parent=(-?\d+) child=\1(?:\r?\n|$)/)
+  assert.equal((output.match(/What if:/g) ?? []).length, 2)
+  assert.doesNotMatch(output, /\[exit code:/)
 })
 
 test('foreground deadlines kill rather than promote; closed stdin and native error behavior', { timeout: 15_000 }, async t => {

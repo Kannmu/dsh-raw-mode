@@ -227,7 +227,13 @@ export default class RawMode extends SandboxPwshExecutor {
   argv(spec) {
     const argv = super.argv(spec)
     const start = argv.at(-1).slice(0, -spec.command.length)
-    argv[argv.length - 1] = `if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') { ${start}$PSStyle.OutputRendering = 'PlainText' }; ${spec.command}`
+    // Start-Process otherwise asks Windows for a fresh console, even from a hidden shell.
+    // An explicit WindowStyle takes precedence. PowerShell excludes NoNewWindow from the Verb parameter set.
+    const quietChildren = `$PSDefaultParameterValues['Start-Process:NoNewWindow'] = {
+      param($binding)
+      if ('WindowStyle' -notin $binding.BoundParameters) { $true }
+    }`
+    argv[argv.length - 1] = `if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') { ${start}$PSStyle.OutputRendering = 'PlainText' }; ${quietChildren}; ${spec.command}`
     return argv
   }
 
