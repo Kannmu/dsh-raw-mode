@@ -1,0 +1,44 @@
+- insert:
+    - id: preset-raw-mode
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: raw-mode
+        name: Raw Mode
+        description: Native PowerShell and image reading with local tool history archives
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              complete: true
+              includeRuntimeContext: false
+              prefix: |-
+                You are running in Windows with PowerShell 7.
+                Available tools: `pwsh` (supports custom timeout) and `read_image`.
+                On each new user message, past tool calls and tool outputs are archived to a local log file to keep context clean, while all user messages and your text responses remain in history. If you need earlier tool outputs, read or search the archived log file via `pwsh`.
+                Reply without calling a tool when you are done or need user input.
+          - id: raw-shell
+            name: cordis:group
+            group: true
+            isolate:
+              shell: true
+            config:
+              - id: raw-mode
+                name: '@local/dsh-raw-mode'
+                config:
+                  timeoutMs: 120000
+                  maxTimeoutMs: 14400000
+                  maxOutputBytes: 32768
+                  maxSpillBytes: 9007199254740991
+              - id: tool-pwsh
+                name: '@deepseek-ai/dsh-tool-pwsh'
+                config:
+                  enableRunInBackground: false
+                  promoteOnTimeout: false
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: false
+              readImage: true
+              write: false
+              edit: false
+              applyPatch: false

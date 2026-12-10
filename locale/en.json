@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Raw mode",
+    "description": "A Windows agent preset with only native PowerShell and image reading. Archives earlier tool history locally."
+  }
+}

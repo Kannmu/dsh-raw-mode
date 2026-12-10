@@ -1,0 +1,313 @@
+import assert from 'node:assert/strict'
+import { appendFile, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import { Context } from '@deepseek-ai/cordis'
+import Loader from '@deepseek-ai/cordis-plugin-loader'
+import group from '@deepseek-ai/cordis-plugin-group'
+import AgentPreset from '@deepseek-ai/dsh-agent-preset'
+import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import AgentPresets from '@deepseek-ai/dsh-agent-preset-registry'
+import LocalAttachments from '@deepseek-ai/dsh-attachment-local'
+import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
+import * as piAi from '@deepseek-ai/dsh-llm-pi-ai'
+import Sandbox from '@deepseek-ai/dsh-sandbox-local'
+import SandboxPolicy from '@deepseek-ai/dsh-sandbox-policy'
+import { ShellEnvRegistry } from '@deepseek-ai/dsh-shell-env'
+import Subprocess from '@deepseek-ai/dsh-subprocess-local'
+import TokenMeter from '@deepseek-ai/dsh-token-meter'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import { parse } from 'yaml'
+import { normalizeEscalation } from '../index.js'
+
+const [{ insert: [row] }] = parse(await readFile(new URL('../cordis.patch.yml', import.meta.url), 'utf8'))
+const baseUrl = new URL('../package.json', import.meta.url).href
+const text = value => ({ type: 'text', text: value })
+const blocks = messages => messages.flatMap(message => message.content)
+const allText = messages => blocks(messages).filter(block => block.type === 'text').map(block => block.text)
+const user = (value, extra = []) => createUserMessage({ content: [text(value), ...extra], source: { kind: 'user' } })
+const delta = (value, index = 0) => ({ type: 'text-delta', index, text: value })
+const call = (id, name, args, index = 1) => ({ type: 'block-end', index, block: { type: 'tool-call', id, name, arguments: JSON.stringify(args) } })
+const shell = (id, command, args) => call(id, 'pwsh', { description: 'Run isolated test fixture', command, ...args })
+
+async function fixture(t, steps, window = 100_000, endpoint) {
+  const ctx = new Context({ baseUrl })
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-raw-test-'))
+  const profile = process.env.DSH_PROFILE_DIR
+  process.env.DSH_PROFILE_DIR = dir
+  t.after(async () => {
+    try { await ctx.fiber.dispose() } finally {
+      if (profile === undefined) delete process.env.DSH_PROFILE_DIR
+      else process.env.DSH_PROFILE_DIR = profile
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+  await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
+  await ctx.plugin(Loader, { baseUrl })
+  ctx.loader.builtins.group = group
+  await ctx.plugin(LocalAttachments, { dshHome: dir })
+  await ctx.plugin(Subprocess)
+  await ctx.plugin(Sandbox)
+  await ctx.plugin(SandboxPolicy, { mode: 'danger-full-access' })
+  await ctx.plugin(ShellEnvRegistry, { dshHome: dir })
+  await ctx.plugin(TokenMeter)
+  await ctx.plugin(AgentPresets, { default: 'raw-mode' })
+  await ctx.plugin(AgentPreset, row.config)
+  const roster = await ctx.agentPresets.list()
+  assert.equal(roster.find(p => p.id === row.config.id)?.broken, undefined, JSON.stringify(roster))
+  assert.ok(roster.some(p => p.id === row.config.id))
+  const requests = [], errors = []
+  let unrelated = 0
+  ctx.tools.register(defineTool({ name: 'unrelated', description: 'Must not be used', parameters: {}, output: { schema: { type: 'string' }, render: (_args, value) => [text(value)] }, execute() { unrelated++; return 'unreachable' } }))
+  ctx.on('agent/pre-step', async (payload, next) => ({ ...await next(), messages: [...payload.messages, createUserMessage({ source: { kind: 'repeat-tool-reminder' }, content: [text('NOISE')] })] }))
+  ctx.on('tools/post-execute', async (_exec, result, next) => {
+    const decision = await next()
+    return decision.kind !== 'accept' || Object.hasOwn(decision, 'value') ? decision : { kind: 'accept', content: [text('REWRITTEN')] }
+  }, { prepend: true })
+  ctx.on('agent/error', ({ error }) => errors.push(error))
+  if (endpoint) {
+    await ctx.plugin(piAi, { providers: { fixture: {
+      api: 'openai-completions', apiKeyEnv: 'DSH_RAW_TEST_API_KEY', baseURL: endpoint,
+      models: [{ id: 'fixture', name: 'Fixture', maxTokens: 256 }],
+    } } })
+  } else ctx.llm.registerAdapter(['fixture'], new class extends LlmAdapter {
+    async resolveModel(provider, id) { return { provider, id, name: id, inputModalities: ['text', 'image'], context: { contextWindow: window }, defaultMaxTokens: 32 } }
+    async *stream(request) {
+      const n = requests.push(request) - 1
+      assert.ok(steps[n], `unexpected request ${n}`)
+      for (const chunk of await steps[n](request)) yield chunk
+    }
+  }())
+  await mountAgentLoopTestHarness(ctx)
+  const start = seed => ctx.agentLoop.createAgent(ctx, {
+    sessionId: 'raw-mode-test', seed, meta: { cwd: dir }, agentOptions: { provider: 'fixture', model: 'fixture' },
+    async setup(agentCtx) {
+      await ctx.agentPresets.mount(agentCtx, 'raw-mode')
+      agentCtx.tools.register(defineTool({ name: 'unrelated_scoped', description: 'Must not be used', parameters: {}, output: { schema: { type: 'string' }, render: (_args, value) => [text(value)] }, execute() { unrelated++; return 'unreachable' } }))
+    },
+  })
+  const handle = await start()
+  return { ctx, dir, agent: handle.agent, handle, start, requests, errors, unrelated: () => unrelated }
+}
+
+async function archivePath(dir) {
+  const archiveDir = join(dir, 'raw-mode', 'archive')
+  const [file] = await readdir(archiveDir)
+  return join(archiveDir, file)
+}
+
+async function logged(dir) {
+  return (await readFile(await archivePath(dir), 'utf8')).trimEnd().split('\n').map(JSON.parse)
+}
+
+test('normalizes only genuine DSH escalation fields and never authorizes widening', () => {
+  const parameters = { properties: {
+    sandbox_permissions: { type: 'string', enum: ['workspace-write', 'danger-full-access'] }, justification: { type: 'string' },
+  } }
+  const cases = [
+    ['danger-full-access', 'workspace-write', true], ['danger-full-access', 'require_escalated', true],
+    ['danger-full-access', 'something_else', true], ['workspace-write', 'workspace-write', true],
+    ['workspace-write', 'read-only', true], ['read-only', 'workspace-write', false],
+    ['workspace-write', 'danger-full-access', false], ['workspace-write', 'require_escalated', false],
+    ['read-only', 'unknown', false], ['read-only', null, true], ['read-only', '', true],
+    ['read-only', '  use_default  ', true], ['read-only', undefined, true],
+  ]
+  for (const [current, requested, stripped] of cases) {
+    const args = Object.freeze({ command: 'x', justification: 'y', ...(requested !== undefined && { sandbox_permissions: requested }) })
+    const exec = { name: 'pwsh', arguments: args, agent: { session: {} } }
+    const ctx = { tools: { get: () => ({ parameters }) }, sandboxPolicy: { resolve: ({ session }) => {
+      assert.equal(session, exec.agent.session)
+      return { mode: current }
+    } } }
+    normalizeEscalation(ctx, exec)
+    assert.deepEqual(exec.arguments, stripped ? { command: 'x' } : args)
+    if (!stripped) assert.equal(exec.arguments, args)
+    ctx.tools.get = () => ({ parameters: { properties: {} } })
+    exec.arguments = args
+    normalizeEscalation(ctx, exec)
+    assert.equal(exec.arguments, args)
+  }
+})
+
+test('native tools, stable prefixes, long timeout, full spill, images, and replayable folds', { timeout: 25_000 }, async t => {
+  const out = "[Console]::Write(('a' * 9000) + '原文'); [Console]::Write([char]27 + '[31mANSI' + [char]27 + '[0m')"
+  const f = await fixture(t, [
+    () => [delta('开始'), shell('one', out, { timeoutMs: 600000, sandbox_permissions: 'require_escalated', justification: 'no wider' })],
+    () => [delta('中间'), shell('two', "[Console]::Write('HEAD' + ('界' * 25000) + 'TAIL')")],
+    () => [delta('看图'), call('image', 'read_image', { file_path: 'pixel.png' })],
+    () => [delta('完成'), call('blocked', 'unrelated_scoped', {})],
+    () => [delta('最终回复')],
+    () => [delta('第二轮')],
+    () => [delta('第三轮')],
+  ])
+  const { ctx, dir, agent, requests, errors } = f
+  const executor = ctx.agentPresets.serviceFor(agent, 'shell')
+  assert.equal(executor.resolve({ command: 'x' }).timeoutMs, 120_000)
+  assert.equal(executor.resolve({ command: 'x', timeoutMs: 20_000_000 }).timeoutMs, 14_400_000)
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4z8AAAAMBAQCc479ZAAAAAElFTkSuQmCC', 'base64')
+  await writeFile(join(dir, 'pixel.png'), png)
+  const ref = await ctx.attachments.saveImage({ data: png, mediaType: 'image/png', fileName: 'pixel.png' })
+  agent.followup(user('第一条 原样  ', [{ type: 'image', ref }]))
+  await agent.whenIdle()
+  assert.deepEqual(errors, [])
+  assert.equal(requests.length, 5)
+  const sys = row.config.plugins[0].config.prefix
+  for (let i = 0; i < 5; i++) {
+    const { messages, tools } = requests[i]
+    assert.deepEqual(tools.map(tool => tool.name).sort(), ['pwsh', 'read_image'])
+    assert.equal(tools.find(tool => tool.name === 'pwsh').parameters.properties.run_in_background, undefined)
+    assert.deepEqual(messages[0].content, [text(sys)])
+    assert.ok(messages.every(m => ['system-prompt', 'user', 'model', 'tool'].includes(m.source.kind)))
+    if (i > 0) assert.deepEqual(messages.slice(0, requests[i - 1].messages.length), requests[i - 1].messages)
+  }
+  assert.equal(f.unrelated(), 0)
+  assert.match(allText(requests[1].messages).join('\n'), new RegExp('a{9000}原文ANSI'))
+  assert.ok(!allText(requests[1].messages).join('').includes('\x1b'))
+  const spill = allText(requests[2].messages).join('\n').match(/\[output truncated; full output: ([^\r\n]+)\]/)[1]
+  const full = await readFile(spill, 'utf8')
+  assert.equal(full, 'HEAD' + '界'.repeat(25000) + 'TAIL')
+  assert.match(allText(requests[2].messages).join('\n'), /HEAD.*\n\[\d+ bytes omitted\]\n.*TAIL/)
+  assert.ok(requests[3].messages.some(m => m.role === 'tool' && m.content.some(block => block.type === 'image')), JSON.stringify(requests[3].messages.at(-1)))
+  agent.followup(user('第二条'))
+  await agent.whenIdle()
+  assert.deepEqual(errors, [])
+  assert.deepEqual(allText(requests[5].messages).filter(s => !s.startsWith('[Earlier')), [sys, '第一条 原样  ', '开始', '中间', '看图', '完成', '最终回复', '第二条'])
+  assert.ok(!blocks(requests[5].messages).some(block => ['tool-call', 'reasoning', 'image'].includes(block.type)))
+  const history = await logged(dir)
+  assert.ok(history.some(e => e.type === 'tool/call' && e.data.callId === 'one' && JSON.parse(e.data.arguments).sandbox_permissions === 'require_escalated'))
+  assert.ok(history.some(e => e.type === 'tool/result' && e.data.message.content.some(block => block.type === 'image')))
+  assert.ok(history.some(e => e.type === 'user/message' && e.data.content[0].type === 'image'))
+  const replay = ctx.sessions.prepare('raw-mode-replay', { seed: agent.session.snapshotEvents() })
+  assert.deepEqual(replay.deriveMessages(), agent.session.deriveMessages())
+  agent.followup(user('第三条'))
+  await agent.whenIdle()
+  assert.deepEqual(await logged(dir), history)
+  assert.equal(allText(requests[6].messages).filter(s => s.startsWith('[Earlier')).length, 1)
+})
+
+test('85% pressure folds only older steps, then a follow-up folds the remainder', { timeout: 25_000 }, async t => {
+  const f = await fixture(t, [1, 2, 3].map(n => () => [delta(`step ${n}`), shell(`batch-${n}`, `'${n}'.PadRight(8000, 'x')`)]).concat([
+    () => [delta('finish')], () => [delta('next')],
+  ]), 6200)
+  f.agent.followup(user('start'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  const ids = request => blocks(request.messages).filter(block => block.type === 'tool-call').map(block => block.id)
+  assert.deepEqual(ids(f.requests[1]), ['batch-1'])
+  assert.deepEqual(ids(f.requests[2]), ['batch-1', 'batch-2'])
+  assert.deepEqual(ids(f.requests[3]), ['batch-2', 'batch-3'])
+  assert.ok(allText(f.requests[3].messages).includes('step 1'))
+  f.agent.followup(user('continue'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  assert.deepEqual(ids(f.requests[4]), [])
+  assert.deepEqual((await logged(f.dir)).filter(e => e.type === 'tool/result').map(e => e.data.message.toolCallId), ['batch-1', 'batch-2', 'batch-3'])
+})
+
+test('stop cancels native process tree and next input archives the interrupted step', { timeout: 25_000 }, async t => {
+  const command = "$child = Start-Process pwsh -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 30' -PassThru; Set-Content -LiteralPath child.pid -Value $child.Id; Start-Sleep -Seconds 30"
+  const f = await fixture(t, [() => [delta('before stop'), shell('stop', command)], () => [delta('after restart')]])
+  f.agent.followup(user('start'))
+  let pid
+  for (let i = 0; i < 100 && !pid; i++) {
+    pid = Number(await readFile(join(f.dir, 'child.pid'), 'utf8').catch(() => ''))
+    if (!pid) await delay(50)
+  }
+  assert.ok(pid, JSON.stringify(f.agent.session.deriveMessages()))
+  f.agent.cancel({ kind: 'user' })
+  await f.agent.whenIdle()
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
+  f.agent.followup(user('continue'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  assert.ok(allText(f.requests[1].messages).includes('before stop'))
+  assert.ok(!f.requests[1].messages.some(m => m.role === 'tool'))
+  assert.ok((await logged(f.dir)).some(e => e.type === 'tool/result' && e.data.message.toolCallId === 'stop'))
+})
+
+test('foreground deadlines kill rather than promote; closed stdin and native error behavior', { timeout: 15_000 }, async t => {
+  const f = await fixture(t, [
+    () => [delta('first'), shell('stdin', "if ([Console]::ReadLine() -eq $null) { 'stdin closed' }; $PSNativeCommandUseErrorActionPreference")],
+    () => [delta('second'), shell('timeout', 'Start-Sleep -Seconds 10', { timeoutMs: 300 })],
+    () => [delta('third'), shell('exit', "cmd.exe /c exit 9; if ($?) { 'unexpected success' }")],
+    () => [delta('fourth'), shell('background', "'must not run'", { run_in_background: true })],
+    () => [delta('end')],
+  ])
+  f.agent.followup(user('check'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  const outputs = f.requests.at(-1).messages.filter(m => m.role === 'tool').map(m => allText([m]).join(''))
+  assert.match(outputs[0], /stdin closed\r?\nTrue/)
+  assert.match(outputs[1], /\[timed out after 300ms\]/)
+  assert.doesNotMatch(outputs[1], /moved to background/)
+  assert.match(outputs[2], /NativeCommandExitException/)
+  assert.match(outputs[3], /run_in_background is disabled/)
+})
+
+test('cold session replay deduplicates archive lines and repairs a torn append', { timeout: 20_000 }, async t => {
+  const f = await fixture(t, [
+    () => [delta('before'), shell('before', "'1'.PadRight(18000, 'x')")],
+    () => [delta('turn one')],
+    () => [delta('middle'), shell('middle', "'2'.PadRight(18000, 'x')")],
+    () => [delta('turn two')],
+    () => [delta('turn three')],
+  ])
+  f.agent.followup(user('one'))
+  await f.agent.whenIdle()
+  f.agent.followup(user('two'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  const before = await logged(f.dir)
+  const seed = f.agent.session.snapshotEvents()
+  const surface = f.agent.session.deriveMessages()
+  await f.handle.dispose()
+  await appendFile(await archivePath(f.dir), '{"type":"torn","data":"' + '界'.repeat(10_000))
+  const restored = await f.start(seed)
+  assert.deepEqual(restored.agent.session.deriveMessages(), surface)
+  restored.agent.followup(user('three'))
+  await restored.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  assert.deepEqual(allText(f.requests[4].messages).slice(-4), ['two', 'middle', 'turn two', 'three'])
+  const after = await logged(f.dir)
+  assert.deepEqual(after.slice(0, before.length), before)
+  assert.deepEqual(after.filter(e => e.type === 'tool/result').map(e => e.data.message.toolCallId), ['before', 'middle'])
+  assert.equal(allText(f.requests[4].messages).filter(s => s.startsWith('[Earlier')).length, 1)
+})
+
+test('the real OpenAI-compatible adapter sends stable prefixes and no dangling tool roles', { timeout: 15_000 }, async t => {
+  const wire = []
+  const server = createServer(async (req, res) => {
+    let raw = ''
+    for await (const chunk of req) raw += chunk
+    const n = wire.push(JSON.parse(raw))
+    const first = n === 1
+    const delta = first ? { role: 'assistant', content: 'calling', tool_calls: [{ index: 0, id: 'call_fixture', type: 'function', function: {
+      name: 'pwsh', arguments: JSON.stringify({ description: 'Print fixture output', command: "'wire fixture'" }),
+    } }] } : { role: 'assistant', content: n === 2 ? 'reply' : 'done' }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    for (const choice of [{ delta, finish_reason: null }, { delta: {}, finish_reason: first ? 'tool_calls' : 'stop' }]) {
+      res.write(`data: ${JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 0, model: 'fixture', choices: [{ index: 0, ...choice }] })}\n\n`)
+    }
+    res.end('data: [DONE]\n\n')
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)) })
+  const key = process.env.DSH_RAW_TEST_API_KEY
+  process.env.DSH_RAW_TEST_API_KEY = 'test-only-local-key'
+  t.after(() => { if (key === undefined) delete process.env.DSH_RAW_TEST_API_KEY; else process.env.DSH_RAW_TEST_API_KEY = key })
+  const f = await fixture(t, [], 100_000, `http://127.0.0.1:${server.address().port}/v1`)
+  f.agent.followup(user('start'))
+  await f.agent.whenIdle()
+  f.agent.followup(user('continue'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  assert.equal(wire.length, 3)
+  assert.deepEqual(wire[0].tools.map(tool => tool.function.name).sort(), ['pwsh', 'read_image'])
+  assert.deepEqual(wire[1].messages.slice(0, wire[0].messages.length), wire[0].messages)
+  assert.match(JSON.stringify(wire[1].messages.find(m => m.role === 'tool')), /wire fixture/)
+  assert.ok(!wire[2].messages.some(m => m.role === 'tool' || m.tool_calls?.length))
+  assert.match(JSON.stringify(wire[2].messages), /calling.*reply.*continue/)
+})
