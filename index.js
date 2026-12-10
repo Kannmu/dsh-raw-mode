@@ -1,14 +1,12 @@
-import { createHash } from 'node:crypto'
-import { constants } from 'node:fs'
-import { mkdir, open } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { open } from 'node:fs/promises'
 import { StringDecoder } from 'node:string_decoder'
 import { stripVTControlCharacters } from 'node:util'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import SandboxPwshExecutor from '@deepseek-ai/dsh-pwsh-sandbox'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session'
+import { estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
 import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
+import { archive } from './archive.js'
 
 const RECORD = 'plugin:raw-mode/archive'
 const MARKER = 'raw-mode-archive'
@@ -111,98 +109,51 @@ function keepAfter(session, nodes) {
   return first
 }
 
-const cursors = new WeakMap()
-
-async function recoverArchive(file) {
-  const { size } = await file.stat()
-  let end = size
-  const suffix = []
-  let lineEnd
-  while (end > 0) {
-    const start = Math.max(0, end - 16 * 1024)
-    const chunk = Buffer.alloc(end - start)
-    await file.read(chunk, 0, chunk.length, start)
-    end = start
-    let last = chunk.length
-    if (lineEnd === undefined) {
-      last = chunk.lastIndexOf(10)
-      if (last < 0) continue
-      lineEnd = start + last + 1
-      if (lineEnd < size) await file.truncate(lineEnd)
-    }
-    const prev = last === 0 ? -1 : chunk.lastIndexOf(10, last - 1)
-    suffix.push(chunk.subarray(prev + 1, last))
-    if (prev >= 0) break
+function projectedTokens(ctx, messages, provider, model, header) {
+  const pricing = ctx.llm.imageRequestPricing(provider, model)
+  const images = pricing ? messages.flatMap(message => message.content.filter(block => block.type === 'image')) : []
+  const prices = images.length ? pricing.priceImages(images) : []
+  if (prices.length !== images.length) throw new Error('Raw Mode image pricing count mismatch')
+  let visual = 0, index = 0
+  let total = estimateToolsTokens(header)
+  for (const message of messages) {
+    const content = message.content.map(block => {
+      if (block.type === 'file') return { type: 'text', text: ctx.llm.fileRequestText(block.attachment) }
+      if (block.type !== 'image' || !pricing) return block
+      const price = prices[index++]
+      visual += price.visualTokens
+      return { type: 'text', text: price.text }
+    })
+    total += ctx.tokenMeter.estimateMessage({ ...message, content })
   }
-  if (lineEnd === undefined) {
-    if (size) await file.truncate(0)
-    return -1
-  }
-  return JSON.parse(Buffer.concat(suffix.reverse()).toString('utf8')).seq
+  return total + visual
 }
 
-async function archive(ctx, session, through) {
-  const profile = ctx.get('profileContext')?.dir || process.env.DSH_PROFILE_DIR || process.env.DSH_HOME || join(homedir(), '.dsh')
-  const dir = join(profile, 'raw-mode', 'archive')
-  const path = join(dir, `${createHash('sha256').update(session.id).digest('hex')}.jsonl`)
-  const entries = []
-  for (let seq = (cursors.get(session) ?? -1) + 1; seq <= through; seq++) {
-    const event = session.eventAt(seq)
-    if (event.type === 'tool/call' || event.type === 'tool/result') entries.push(event)
-    else if (event.type === 'user/message' || event.type === 'assistant/message') {
-      const message = original(event)
-      const content = message.content.filter(block => block.type === 'image' || block.type === 'tool-call')
-      if (content.length) entries.push({ seq, time: event.time, type: event.type, data: { id: message.id, content } })
-    }
-  }
-  if (!entries.length) return undefined
-  await mkdir(dir, { recursive: true, mode: 0o700 })
-  // Windows append-only descriptors cannot truncate a torn write. The session's driver is the only writer.
-  const file = await open(path, constants.O_RDWR | constants.O_CREAT, 0o600)
-  try {
-    const last = cursors.get(session) ?? await recoverArchive(file)
-    let { size: position } = await file.stat()
-    cursors.delete(session)
-    for (const entry of entries) {
-      if (entry.seq <= last) continue
-      const line = Buffer.from(`${JSON.stringify(entry)}\n`)
-      for (let offset = 0; offset < line.length;) {
-        const { bytesWritten } = await file.write(line, offset, line.length - offset, position)
-        if (bytesWritten === 0) throw new Error('Could not append to the raw-mode archive')
-        offset += bytesWritten
-        position += bytesWritten
-      }
-    }
-    await file.sync()
-    cursors.set(session, Math.max(last, through))
-    return path
-  } finally { await file.close() }
-}
-
-export async function fold(ctx, { agent: { session }, signal, modelSelection }, newInput) {
+export async function fold(ctx, { agent: { session }, signal, modelSelection }, pending) {
   const nodes = session.surface.nodes.map(seq => [seq, session.deriveEventMessage(session.eventAt(seq))])
+  const newInput = pending.some(human)
   if (!newInput) {
     const { provider, model } = modelSelection
     const prior = session.requestContext()
+    const header = session.requestHeader()
     const sameModel = prior?.provider === provider && prior.model === model
-    const info = sameModel ? undefined : await ctx.llm.resolveModelInfo(provider, model, signal)
-    const window = sameModel ? prior.contextWindow : info?.context?.contextWindow
+    const info = sameModel && prior.contextWindow ? undefined : await ctx.llm.resolveModelInfo(provider, model, signal)
+    const window = (sameModel ? prior.contextWindow : undefined) ?? info?.context?.contextWindow
     if (!window) return false
-    const meter = ctx.tokenMeter
-    const reserve = (sameModel ? session.requestHeader()?.config.maxTokens : info?.defaultMaxTokens) ?? 0
-    const removed = nodes.reduce((sum, [seq, current]) => {
-      const raw = original(session.eventAt(seq))
-      return current === raw ? sum : sum + meter.estimateMessage(raw) - (current ? meter.estimateMessage(current) : 0)
-    }, 0)
-    if (meter.measure(session).totalTokens - removed + reserve < window * 0.85) return false
+    const reserve = (sameModel ? header?.config.maxTokens : undefined) ?? info?.defaultMaxTokens ?? 0
+    const messages = [...nodes.map(([, message]) => message).filter(Boolean), ...pending]
+    // The Host meter anchors to provider usage but replays the original surface.
+    // Raw Mode needs only the current, projected request and pending additions.
+    if (projectedTokens(ctx, messages, provider, model, header) + reserve < window * 0.75) return false
   }
   const through = (newInput ? session.seq : keepAfter(session, nodes)) - 1
   if (!nodes.some(([seq, message]) => seq <= through && retained(message) !== message)) return false
   const path = await archive(ctx, session, through)
   signal.throwIfAborted()
-  if (path && !nodes.some(([, message]) => message?.source.kind === MARKER)) {
+  const notice = `[Earlier tool calls and outputs archived to: ${path}]`
+  if (path && !nodes.some(([, message]) => message?.source.kind === MARKER && message.content[0]?.text === notice)) {
     session.append('user/message', createUserMessage({
-      source: { kind: MARKER }, content: [{ type: 'text', text: `[Earlier tool calls and outputs archived to: ${path}]` }],
+      source: { kind: MARKER }, content: [{ type: 'text', text: notice }],
     }), { surfaceOp: 'append' })
   }
   appendPluginRecord(session, RECORD, { through })
@@ -236,7 +187,7 @@ export default class RawMode extends SandboxPwshExecutor {
       const decision = await next()
       if (decision.kind !== 'enter') return decision
       const messages = decision.messages.filter(admitted)
-      const changed = await fold(ctx, payload, messages.some(human))
+      const changed = await fold(ctx, payload, messages)
       return { ...decision, messages, ...(changed && { startsRequestSeries: true }) }
     }, { prepend: true })
     ctx.on('tools/pre-execute', (exec, next) => { stripEscalation(exec); return next() }, { prepend: true })
@@ -258,7 +209,7 @@ export default class RawMode extends SandboxPwshExecutor {
   argv(spec) {
     const argv = super.argv(spec)
     const start = argv.at(-1).slice(0, -spec.command.length)
-    argv[argv.length - 1] = `if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') { ${start}$PSStyle.OutputRendering = 'PlainText' }; $PSNativeCommandUseErrorActionPreference = $true; ${spec.command}`
+    argv[argv.length - 1] = `if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') { ${start}$PSStyle.OutputRendering = 'PlainText' }; ${spec.command}`
     return argv
   }
 

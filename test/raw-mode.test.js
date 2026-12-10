@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { appendFile, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -16,6 +17,7 @@ import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import * as piAi from '@deepseek-ai/dsh-llm-pi-ai'
 import Sandbox from '@deepseek-ai/dsh-sandbox-local'
 import SandboxPolicy, { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
+import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 import { ShellEnvRegistry } from '@deepseek-ai/dsh-shell-env'
 import Subprocess from '@deepseek-ai/dsh-subprocess-local'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
@@ -103,12 +105,18 @@ async function fixture(t, steps, window = 100_000, endpoint, api = 'openai-compl
 
 async function archivePath(dir) {
   const archiveDir = join(dir, 'raw-mode', 'archive')
-  const [file] = await readdir(archiveDir)
+  const files = await readdir(archiveDir)
+  const [file] = files.filter(file => file.endsWith('.log'))
+  assert.ok(file, 'expected a multiline archive')
   return join(archiveDir, file)
 }
 
 async function logged(dir) {
-  return (await readFile(await archivePath(dir), 'utf8')).trimEnd().split('\n').map(JSON.parse)
+  const archive = await readFile(await archivePath(dir), 'utf8')
+  const records = [...archive.matchAll(/^<<<SEQ:(\d+) ([a-z/]+)>>>\n([\s\S]*?)\n<<<END:\1>>>\n/gm)]
+  assert.equal(records.map(match => match[0]).join(''), archive)
+  assert.equal(new Set(records.map(match => match[1])).size, records.length)
+  return records.map(([, seq, type, body]) => ({ seq: Number(seq), type, body, callId: body.match(/^Call ID: (.*)$/m)?.[1] }))
 }
 
 test('stale escalation fields cannot override the standing session policy', { timeout: 15_000 }, async t => {
@@ -193,9 +201,9 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   assert.deepEqual(allText(requests[5].messages.filter(m => m.source.kind !== 'runtime-context')).filter(s => !s.startsWith('[Earlier')), [sys, '第一条 原样  ', '开始', '中间', '看图', '完成', '最终回复', '第二条'])
   assert.ok(!blocks(requests[5].messages).some(block => ['tool-call', 'reasoning', 'image'].includes(block.type)))
   const history = await logged(dir)
-  assert.ok(history.some(e => e.type === 'tool/call' && e.data.callId === 'one' && JSON.parse(e.data.arguments).sandbox_permissions === 'require_escalated'))
-  assert.ok(history.some(e => e.type === 'tool/result' && e.data.message.content.some(block => block.type === 'image')))
-  assert.ok(history.some(e => e.type === 'user/message' && e.data.content[0].type === 'image'))
+  assert.ok(history.some(e => e.type === 'tool/call' && e.callId === 'one' && e.body.includes('require_escalated')))
+  assert.ok(history.some(e => e.type === 'tool/result' && e.body.includes('[image]')))
+  assert.ok(history.some(e => e.type === 'user/message' && e.body.includes('[image]')))
   const replay = ctx.sessions.prepare('raw-mode-replay', { seed: agent.session.snapshotEvents() })
   assert.deepEqual(replay.deriveMessages(), agent.session.deriveMessages())
   agent.followup(user('第三条'))
@@ -204,23 +212,28 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   assert.equal(allText(requests[6].messages).filter(s => s.startsWith('[Earlier')).length, 1)
 })
 
-test('85% pressure folds only older steps, then a follow-up folds the remainder', { timeout: 25_000 }, async t => {
-  const f = await fixture(t, [1, 2, 3].map(n => () => [delta(`step ${n}`), shell(`batch-${n}`, `'${n}'.PadRight(8000, 'x')`)]).concat([
-    () => [delta('finish')], () => [delta('next')],
-  ]), 6200)
+test('75% pressure uses the projected history through consecutive folds', { timeout: 25_000 }, async t => {
+  const f = await fixture(t, [1, 2, 3, 4, 5].map(n => request => [
+    delta(`step ${n}`), shell(`batch-${n}`, `'${n}'.PadRight(8000, 'x')`),
+    { type: 'usage', usage: { inputTokens: request.messages.reduce((total, message) => total + f.ctx.tokenMeter.estimateMessage(message), 600), outputTokens: 64 } },
+  ]).concat([() => [delta('finish')], () => [delta('next')]]), 8700)
+  assert.equal(f.ctx.get('compaction'), undefined)
+  assert.equal(f.ctx.agentPresets.serviceFor(f.agent, 'compaction'), undefined)
   f.agent.followup(user('start'))
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
   const ids = request => blocks(request.messages).filter(block => block.type === 'tool-call').map(block => block.id)
-  assert.deepEqual(ids(f.requests[1]), ['batch-1'])
-  assert.deepEqual(ids(f.requests[2]), ['batch-1', 'batch-2'])
-  assert.deepEqual(ids(f.requests[3]), ['batch-2', 'batch-3'])
-  assert.ok(allText(f.requests[3].messages).includes('step 1'))
+  assert.deepEqual(f.requests.slice(1).map(ids), [
+    ['batch-1'], ['batch-1', 'batch-2'], ['batch-2', 'batch-3'],
+    ['batch-3', 'batch-4'], ['batch-4', 'batch-5'],
+  ])
+  assert.deepEqual(allText(f.requests[5].messages).filter(text => text.startsWith('step ')), ['step 1', 'step 2', 'step 3', 'step 4', 'step 5'])
+  assert.equal(f.agent.session.snapshotEvents().filter(event => event.type === 'plugin:raw-mode/archive').length, 3)
   f.agent.followup(user('continue'))
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
-  assert.deepEqual(ids(f.requests[4]), [])
-  assert.deepEqual((await logged(f.dir)).filter(e => e.type === 'tool/result').map(e => e.data.message.toolCallId), ['batch-1', 'batch-2', 'batch-3'])
+  assert.deepEqual(ids(f.requests[6]), [])
+  assert.deepEqual((await logged(f.dir)).filter(e => e.type === 'tool/result').map(e => e.callId), [1, 2, 3, 4, 5].map(n => `batch-${n}`))
 })
 
 test('stop cancels native process tree and next input archives the interrupted step', { timeout: 25_000 }, async t => {
@@ -241,14 +254,14 @@ test('stop cancels native process tree and next input archives the interrupted s
   assert.deepEqual(f.errors, [])
   assert.ok(allText(f.requests[1].messages).includes('before stop'))
   assert.ok(!f.requests[1].messages.some(m => m.role === 'tool'))
-  assert.ok((await logged(f.dir)).some(e => e.type === 'tool/result' && e.data.message.toolCallId === 'stop'))
+  assert.ok((await logged(f.dir)).some(e => e.type === 'tool/result' && e.callId === 'stop'))
 })
 
 test('foreground deadlines kill rather than promote; closed stdin and native error behavior', { timeout: 15_000 }, async t => {
   const f = await fixture(t, [
-    () => [delta('first'), shell('stdin', "if ([Console]::ReadLine() -eq $null) { 'stdin closed' }; $PSNativeCommandUseErrorActionPreference")],
+    () => [delta('first'), shell('stdin', "if ([Console]::ReadLine() -eq $null) { 'stdin closed' }; $PSStyle.OutputRendering")],
     () => [delta('second'), shell('timeout', 'Start-Sleep -Seconds 10', { timeoutMs: 300 })],
-    () => [delta('third'), shell('exit', "cmd.exe /c exit 9; if ($?) { 'unexpected success' }")],
+    () => [delta('third'), shell('exit', "cmd.exe /c exit 9; if ($?) { 'unexpected success' }; \"native=$LASTEXITCODE\"; exit $LASTEXITCODE")],
     () => [delta('fourth'), shell('background', "'must not run'", { run_in_background: true })],
     () => [delta('end')],
   ])
@@ -256,16 +269,18 @@ test('foreground deadlines kill rather than promote; closed stdin and native err
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
   const outputs = f.requests.at(-1).messages.filter(m => m.role === 'tool').map(m => allText([m]).join(''))
-  assert.match(outputs[0], /stdin closed\r?\nTrue/)
+  assert.match(outputs[0], /stdin closed\r?\nPlainText/)
   assert.match(outputs[1], /\[timed out after 300ms\]/)
   assert.doesNotMatch(outputs[1], /moved to background/)
-  assert.match(outputs[2], /NativeCommandExitException/)
+  assert.match(outputs[2], /native=9\r?\n+\[exit code: 9\]/)
+  assert.doesNotMatch(outputs[2], /NativeCommandExitException|unexpected success/)
   assert.match(outputs[3], /run_in_background is disabled/)
 })
 
 test('cold session replay deduplicates archive lines and repairs a torn append', { timeout: 20_000 }, async t => {
+  const multiline = "1..700 | ForEach-Object { \"行 $_\" }; '<<<END:777>>>'; '<<<SEQ:777 tool/result>>>'"
   const f = await fixture(t, [
-    () => [delta('before'), shell('before', "'1'.PadRight(18000, 'x')")],
+    () => [delta('before'), shell('before', multiline)],
     () => [delta('turn one')],
     () => [delta('middle'), shell('middle', "'2'.PadRight(18000, 'x')")],
     () => [delta('turn two')],
@@ -277,10 +292,14 @@ test('cold session replay deduplicates archive lines and repairs a torn append',
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
   const before = await logged(f.dir)
+  const output = before.find(e => e.type === 'tool/result' && e.callId === 'before').body
+  assert.match(output, /行 349\r?\n行 350\r?\n行 351/)
+  assert.match(output, /^\\<<<END:777>>>\r?$/m)
+  assert.match(output, /^\\<<<SEQ:777 tool\/result>>>\r?$/m)
   const seed = f.agent.session.snapshotEvents()
   const surface = f.agent.session.deriveMessages()
   await f.handle.dispose()
-  await appendFile(await archivePath(f.dir), '{"type":"torn","data":"' + '界'.repeat(10_000))
+  await appendFile(await archivePath(f.dir), '<<<SEQ:999 tool/result>>>\n' + '界\n'.repeat(10_000) + '<<<END:999>>>')
   const restored = await f.start(seed)
   assert.deepEqual(restored.agent.session.deriveMessages(), surface)
   restored.agent.followup(user('three'))
@@ -289,8 +308,45 @@ test('cold session replay deduplicates archive lines and repairs a torn append',
   assert.deepEqual(allText(f.requests[4].messages).slice(-4), ['two', 'middle', 'turn two', 'three'])
   const after = await logged(f.dir)
   assert.deepEqual(after.slice(0, before.length), before)
-  assert.deepEqual(after.filter(e => e.type === 'tool/result').map(e => e.data.message.toolCallId), ['before', 'middle'])
+  assert.deepEqual(after.filter(e => e.type === 'tool/result').map(e => e.callId), ['before', 'middle'])
   assert.equal(allText(f.requests[4].messages).filter(s => s.startsWith('[Earlier')).length, 1)
+})
+
+test('an old JSONL archive stays readable when its session starts a multiline archive', { timeout: 20_000 }, async t => {
+  const f = await fixture(t, [
+    () => [delta('before'), shell('legacy', "'legacy output'")], () => [delta('first answer')],
+    () => [delta('middle'), shell('new', "'new output'")], () => [delta('second answer')],
+    () => [delta('third answer')],
+  ])
+  f.agent.followup(user('one'))
+  await f.agent.whenIdle()
+  const { session } = f.agent
+  const dir = join(f.dir, 'raw-mode', 'archive')
+  const basename = createHash('sha256').update(session.id).digest('hex')
+  const legacy = join(dir, `${basename}.jsonl`)
+  const contents = session.snapshotEvents().filter(event => event.type === 'tool/call' || event.type === 'tool/result')
+    .map(event => `${JSON.stringify(event)}\n`).join('')
+  await mkdir(dir, { recursive: true })
+  await writeFile(legacy, contents)
+  const through = session.seq - 1
+  session.append('user/message', createUserMessage({
+    source: { kind: 'raw-mode-archive' }, content: [text(`[Earlier tool calls and outputs archived to: ${legacy}]`)],
+  }), { surfaceOp: 'append' })
+  appendPluginRecord(session, 'plugin:raw-mode/archive', { through })
+  const seed = session.snapshotEvents()
+  await f.handle.dispose()
+  const restored = await f.start(seed)
+  restored.agent.followup(user('two'))
+  await restored.agent.whenIdle()
+  assert.ok(!blocks(f.requests[2].messages).some(block => block.type === 'tool-call'))
+  restored.agent.followup(user('three'))
+  await restored.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  assert.equal(await readFile(legacy, 'utf8'), contents)
+  assert.deepEqual((await logged(f.dir)).filter(e => e.type === 'tool/result').map(e => e.callId), ['legacy', 'new'])
+  const notices = allText(f.requests[4].messages).filter(line => line.startsWith('[Earlier'))
+  assert.ok(notices.some(line => line.endsWith('.jsonl]')))
+  assert.ok(notices.some(line => line.endsWith('.log]')))
 })
 
 test('one model step can batch native pwsh calls, but DSH runs them in order', { timeout: 15_000 }, async t => {
