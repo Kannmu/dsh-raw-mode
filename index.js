@@ -1,29 +1,26 @@
-import { open } from 'node:fs/promises'
-import { StringDecoder } from 'node:string_decoder'
-import { stripVTControlCharacters } from 'node:util'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { createUserMessage, lastAssistantStreamChunk } from '@deepseek-ai/dsh-llm'
 import SandboxPwshExecutor from '@deepseek-ai/dsh-pwsh-sandbox'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 import { estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
 import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
-import { archive } from './archive.js'
+import { archive, saveResult, saveUncaptured } from './archive.js'
+import { fullResultNotice, previewShell, shortenText } from './preview.js'
 
 const RECORD = 'plugin:raw-mode/archive'
 const MARKER = 'raw-mode-archive'
 const TOOLS = new Set(['pwsh', 'read_image'])
-const PREVIEW = 12 * 1024
-const PWSH_FIELDS = new Set(['description', 'command', 'timeoutMs', 'workdir'])
+const PWSH_FIELDS = new Set(['command', 'timeoutMs', 'workdir'])
 const escalationHint = /\n\[sandbox: escalation available — retry this exact command once with sandbox_permissions \(the narrowest wider mode that suffices\) \+ justification; the approval prompt asks the user\](?=(?:\n\[(?:timed out after|stopped:|killed by signal:|exit code:) [^\n]*\])*$)/
 const human = message => message?.source?.kind === 'user'
 const nativeContext = message => message.source.kind === 'agent-instructions' || message.source.kind === 'runtime-context'
 const admitted = message => human(message) || nativeContext(message)
 
-const pwshDescription = 'Run PowerShell 7 in a fresh foreground process with closed stdin. Returns stdout/stderr and a file path for spilled output. Verify absolute targets before moving or deleting. Do not bypass sandbox denials.'
+const pwshDescription = 'Run PowerShell 7 with -NoProfile and closed stdin in the foreground. Long output is previewed and archived. Verify absolute targets before moving or deleting. Do not bypass sandbox denials.'
 
 function describePwsh(schema, config) {
   const max = config.maxTimeoutMs.get()
   const descriptions = {
-    description: 'Brief action for the UI (5–10 words).',
     command: 'PowerShell code to execute.',
     timeoutMs: `Deadline in milliseconds. Defaults to ${Math.min(config.timeoutMs.get(), max)}; capped at ${max}. Kills the command on expiry.`,
     workdir: 'Use instead of cd. Defaults to the session directory; relative paths resolve there.',
@@ -35,34 +32,32 @@ function describePwsh(schema, config) {
   const required = parameters.required?.filter(name => PWSH_FIELDS.has(name))
   return { ...schema, description: pwshDescription, parameters: { ...parameters, properties, ...(required && { required }) } }
 }
-// Also remove escape introducers left behind when a preview cuts through an ANSI sequence.
-const plain = text => stripVTControlCharacters(text).replace(/[\x1b\x90\x98\x9b-\x9f]/g, '')
-
 function hasEscalationArgs(exec) {
   return exec.name === 'pwsh' && exec.arguments !== null && typeof exec.arguments === 'object'
     && (Object.hasOwn(exec.arguments, 'sandbox_permissions') || Object.hasOwn(exec.arguments, 'justification'))
 }
 
-function stripEscalation(exec) {
-  if (!hasEscalationArgs(exec)) return
+function preparePwshArgs(exec) {
+  if (exec.name !== 'pwsh' || !exec.arguments || typeof exec.arguments !== 'object' || Array.isArray(exec.arguments)) return
   const { sandbox_permissions: _mode, justification: _reason, ...args } = exec.arguments
-  exec.arguments = Object.freeze(args)
+  // The host's native tool still validates this private display field. It is absent from the request schema and journaled model arguments.
+  exec.arguments = Object.freeze({ ...args, description: 'PowerShell' })
 }
 
-export async function preview(output) {
-  if (!output.truncated || !output.spillPath) return { ...output, text: plain(output.text) }
-  const file = await open(output.spillPath, 'r')
-  try {
-    const { size } = await file.stat()
-    const length = Math.min(PREVIEW, Math.floor(size / 2))
-    const head = Buffer.alloc(length)
-    const tail = Buffer.alloc(length)
-    await file.read(head, 0, head.length, 0)
-    await file.read(tail, 0, tail.length, size - tail.length)
-    const start = tail.findIndex(byte => (byte & 0xc0) !== 0x80)
-    const text = `${new StringDecoder('utf8').write(head)}\n[${size - head.length - tail.length} bytes omitted]\n${tail.subarray(start < 0 ? tail.length : start).toString('utf8')}`
-    return { ...output, text: plain(text) }
-  } finally { await file.close() }
+function toolCallEvent(session, exec) {
+  for (let seq = session.seq - 1; seq >= 0; seq--) {
+    const event = session.eventAt(seq)
+    if (event.type === 'tool/call' && event.data.callId === exec.callId && event.data.name === exec.name) return event
+    if (event.type === 'assistant/message') break
+  }
+}
+
+function compactContent(content, path) {
+  return content.map(block => {
+    if (block.type !== 'text') return block
+    const text = shortenText(block.text)
+    return text === block.text ? block : { ...block, text: text + fullResultNotice(path) }
+  })
 }
 
 function retained(message) {
@@ -136,6 +131,18 @@ function projectedTokens(ctx, messages, provider, model, header) {
   return total + visual
 }
 
+function lastSample(session) {
+  for (let seq = session.seq - 1; seq >= 0; seq--) {
+    const { type, data } = session.eventAt(seq)
+    if (type === RECORD || type === 'request/header') break
+    if (type !== 'assistant/message' && type !== 'assistant/attempt') continue
+    const usage = data.usage ?? lastAssistantStreamChunk(data.stream ?? [], 'usage')?.usage
+    if (!usage) continue
+    const tokens = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0)
+    if (Number.isSafeInteger(tokens) && tokens > 0) return { seq, tokens }
+  }
+}
+
 export async function fold(ctx, { agent: { session }, signal, modelSelection }, pending) {
   const nodes = session.surface.nodes.map(seq => [seq, session.deriveEventMessage(session.eventAt(seq))])
   const newInput = pending.some(human)
@@ -148,16 +155,15 @@ export async function fold(ctx, { agent: { session }, signal, modelSelection }, 
     const window = (sameModel ? prior.contextWindow : undefined) ?? info?.context?.contextWindow
     if (!window) return false
     const reserve = (sameModel ? header?.config.maxTokens : undefined) ?? info?.defaultMaxTokens ?? 0
-    const messages = [...nodes.map(([, message]) => message).filter(Boolean), ...pending]
-    // The Host meter anchors to provider usage but replays the original surface.
-    // Raw Mode needs only the current, projected request and pending additions.
-    if (projectedTokens(ctx, messages, provider, model, header) + reserve < window * 0.75) return false
+    const sample = sameModel ? lastSample(session) : undefined
+    const additions = nodes.filter(([seq]) => !sample || seq >= sample.seq).map(([, message]) => message).filter(Boolean)
+    const estimated = projectedTokens(ctx, [...additions, ...pending], provider, model, sample ? undefined : header)
+    if ((sample?.tokens ?? 0) + estimated + reserve < window * 0.75) return false
   }
   const through = (newInput ? session.seq : keepAfter(session, nodes)) - 1
   const shouldFold = nodes.some(([seq, message]) => seq <= through && retained(message) !== message)
-  // On a new turn, rebuild in the current workspace even if a previous version already folded everything.
   if (!shouldFold && !newInput) return false
-  const path = await archive(ctx.workingDirectory.get(session), session, through)
+  const path = await archive(ctx.attachments, ctx.workingDirectory.get(session), session, through)
   signal.throwIfAborted()
   let noticeSeq
   if (path) {
@@ -179,9 +185,10 @@ export async function fold(ctx, { agent: { session }, signal, modelSelection }, 
 }
 
 export default class RawMode extends SandboxPwshExecutor {
-  static inject = [...SandboxPwshExecutor.inject, 'sessions', 'tools', 'llm', 'tokenMeter', 'workingDirectory']
+  static inject = [...SandboxPwshExecutor.inject, 'sessions', 'tools', 'llm', 'tokenMeter', 'workingDirectory', 'attachments']
   #stop = new AbortController()
   #running = new Set()
+  #shellScope = new AsyncLocalStorage()
 
   constructor(ctx, config) {
     super(ctx, config)
@@ -194,6 +201,15 @@ export default class RawMode extends SandboxPwshExecutor {
     ctx.tools.restrict([...TOOLS].every(name => inherited.includes(name))
       ? { allow: [...TOOLS] } : { deny: inherited.filter(name => !TOOLS.has(name)) })
     ctx.tools.setExecutor(new class extends NativeToolExecutor {
+      async execute(input) {
+        const session = input.log && input.agent?.session
+        const from = session?.seq
+        try { return await super.execute({ ...input, maxParallelToolCalls: 1 }) }
+        finally {
+          if (session) await saveUncaptured(ctx.attachments, ctx.workingDirectory.get(session), session, from)
+        }
+      }
+
       describe(tools) {
         const input = super.describe(tools.filter(tool => TOOLS.has(tool.name)))
         return { ...input, schemas: input.schemas.map(schema => schema.name === 'pwsh' ? describePwsh(schema, config) : schema) }
@@ -208,17 +224,34 @@ export default class RawMode extends SandboxPwshExecutor {
       const changed = await fold(ctx, payload, messages)
       return { ...decision, messages, ...(changed && { startsRequestSeries: true }) }
     }, { prepend: true })
-    ctx.on('tools/pre-execute', (exec, next) => { stripEscalation(exec); return next() }, { prepend: true })
+    ctx.on('tools/pre-execute', (exec, next) => { preparePwshArgs(exec); return next() }, { prepend: true })
     // Guards run after pre-execute, so another listener cannot reintroduce an escalation.
     ctx.tools.guard(exec => hasEscalationArgs(exec) ? 'Raw Mode uses the standing sandbox policy' : undefined)
-    // Returning the native value explicitly also makes outer save-token middleware skip rewriting it.
+    const shellResults = new WeakMap()
+    ctx.on('tools/execute', (exec, next) => exec.name === 'pwsh'
+      ? this.#shellScope.run(shell => shellResults.set(exec, shell), next)
+      : next(), { prepend: true })
     ctx.on('tools/post-execute', async (exec, result) => {
-      if (result.isError) return { kind: 'block', feedback: result.content, info: result.error?.info, additionalContexts: result.additionalContexts }
-      if (exec.name === 'pwsh' && result.value.sandbox?.denied) {
-        const content = result.content.map(block => block.type === 'text'
-          ? { ...block, text: block.text.replace(escalationHint, '') } : block)
-        return { kind: 'accept', content }
+      const session = exec.agent?.session
+      const call = session && toolCallEvent(session, exec)
+      const shell = shellResults.get(exec)
+      const path = call && await saveResult(ctx.attachments, ctx.workingDirectory.get(session), session, call, result, shell)
+      if (!result.isError && shell && result.value.kind === 'foreground') {
+        const { stdout, stderr, shortened } = await previewShell(shell)
+        if (path && shortened) (stderr.text ? stderr : stdout).text += fullResultNotice(path)
+        const value = { ...result.value, stdout, stderr }
+        if (value.sandbox?.denied) {
+          const tool = ctx.tools.get('pwsh', exec.agent)
+          const content = tool.output.render(exec.arguments, value).map(block => block.type === 'text'
+            ? { ...block, text: block.text.replace(escalationHint, '') } : block)
+          return { kind: 'accept', content }
+        }
+        // An explicit value keeps outer save-token middleware from reprocessing the preview.
+        return { kind: 'accept', value }
       }
+      const content = path ? compactContent(result.content, path) : result.content
+      if (result.isError) return { kind: 'block', feedback: content, info: result.error?.info, additionalContexts: result.additionalContexts }
+      if (content.some((block, i) => block !== result.content[i])) return { kind: 'accept', content }
       return { kind: 'accept', value: result.value }
     }, { prepend: true })
     ctx.on('agent/request-error', ({ failure }, next) => failure.code === 'IMAGE_OFFLOAD_REQUIRED' ? Promise.resolve(undefined) : next(), { prepend: true })
@@ -227,6 +260,7 @@ export default class RawMode extends SandboxPwshExecutor {
   argv(spec) {
     const argv = super.argv(spec)
     const start = argv.at(-1).slice(0, -spec.command.length)
+    if (!argv.slice(1, -2).some(arg => arg.toLowerCase() === '-noprofile')) argv.splice(1, 0, '-NoProfile')
     // Start-Process otherwise asks Windows for a fresh console, even from a hidden shell.
     // An explicit WindowStyle takes precedence. PowerShell excludes NoNewWindow from the Verb parameter set.
     const quietChildren = `$PSDefaultParameterValues['Start-Process:NoNewWindow'] = {
@@ -240,9 +274,11 @@ export default class RawMode extends SandboxPwshExecutor {
   async execute(spec) {
     const signal = AbortSignal.any(spec.signal ? [spec.signal, this.#stop.signal] : [this.#stop.signal])
     const started = super.execute({ ...spec, signal })
-    const done = started.then(execution => execution.result()).then(async result => ({
-      ...result, stdout: await preview(result.stdout), stderr: await preview(result.stderr),
-    }))
+    const capture = this.#shellScope.getStore()
+    const done = started.then(execution => execution.result()).then(result => {
+      capture?.(result)
+      return result
+    })
     this.#running.add(done)
     const clear = () => this.#running.delete(done)
     done.then(clear, clear)
