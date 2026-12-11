@@ -61,7 +61,12 @@ jobs:
           if (@($rg).Count -ne 1) { throw 'Expected one rg.exe.' }
           $rg.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - run: npm ci
-      - run: npm test
+      - name: Run Windows tests
+        # Avoid the runner account's DOS short-name alias in workspace paths.
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: npm test
       - name: Pack the tested source
         shell: pwsh
         run: |
