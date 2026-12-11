@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
+import { crc32, deflateSync } from 'node:zlib'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import group from '@deepseek-ai/cordis-plugin-group'
@@ -24,8 +25,10 @@ import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { parse } from 'yaml'
 
-const [{ insert: [row] }] = parse(await readFile(new URL('../cordis.patch.yml', import.meta.url), 'utf8'))
-const baseUrl = new URL('../package.json', import.meta.url).href
+const packageUrl = new URL('../package.json', import.meta.url)
+const baseUrl = packageUrl.href
+const { dsh } = JSON.parse(await readFile(packageUrl, 'utf8'))
+const [{ insert: [row] }] = parse(await readFile(new URL(dsh.bundle.patch, packageUrl), 'utf8'))
 const text = value => ({ type: 'text', text: value })
 const blocks = messages => messages.flatMap(message => message.content)
 const allText = messages => blocks(messages).filter(block => block.type === 'text').map(block => block.text)
@@ -106,21 +109,32 @@ async function fixture(t, steps, window = 100_000, endpoint, api = 'openai-compl
   return { ctx, dir, profile, agent: handle.agent, handle, start, requests, errors, unrelated: () => unrelated }
 }
 
+const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4z8AAAAMBAQCc479ZAAAAAElFTkSuQmCC', 'base64')
+
 async function archivePath(dir) {
-  const archiveDir = join(dir, '.archived_context', 'folded')
-  const files = await readdir(archiveDir)
-  const [file] = files.filter(file => file.endsWith('.log'))
-  assert.ok(file, 'expected a multiline archive')
-  return join(archiveDir, file)
+  const root = join(dir, '.archived_context')
+  const names = await readdir(root)
+  assert.equal(names.length, 1, 'expected exactly one session directory')
+  assert.match(names[0], /^[a-f0-9]{64}$/)
+  return join(root, names[0])
 }
 
 async function logged(dir) {
-  const archive = await readFile(await archivePath(dir), 'utf8')
-  const records = [...archive.matchAll(/^<<<SEQ:(\d+) ([a-z/]+)>>>\n([\s\S]*?)\n<<<END:\1>>>\n/gm)]
-  assert.equal(records.map(match => match[0]).join(''), archive)
-  assert.equal(new Set(records.map(match => match[1])).size, records.length)
-  return records.map(([, seq, type, body]) => ({ seq: Number(seq), type, body, callId: body.match(/^Call ID: (.*)$/m)?.[1] }))
+  const archive = await archivePath(dir)
+  const files = (await readdir(archive)).filter(name => name.endsWith('.log'))
+  const records = await Promise.all(files.map(async name => {
+    const [, seq, kind] = /^(\d{4,})-([\w-]+)\.log$/.exec(name)
+    const path = join(archive, name)
+    const body = await readFile(path, 'utf8')
+    return { seq: Number(seq), kind, path, body, callId: body.match(/^Call ID: (.*)$/m)?.[1] }
+  }))
+  assert.equal(new Set(records.map(record => record.seq)).size, records.length)
+  return records.sort((a, b) => a.seq - b.seq)
 }
+
+const resultIds = records => records.flatMap(record => record.callId === undefined ? [] : [record.callId])
+const notices = request => allText(request.messages.filter(m => m.source.kind === 'raw-mode-archive'))
+const imagePath = log => /^\[image\] (.*) \(image\/\w+, \d+x\d+\)$/m.exec(log)?.[1]
 
 test('stale escalation fields cannot override the standing session policy', { timeout: 15_000 }, async t => {
   const command = "Set-Content -LiteralPath marker.txt -Value 'would write'; if ($?) { 'write succeeded' }"
@@ -153,23 +167,27 @@ test('stale escalation fields cannot override the standing session policy', { ti
 
 test('native tools, stable prefixes, long timeout, full spill, images, and replayable folds', { timeout: 25_000 }, async t => {
   const out = "[Console]::Write(('a' * 9000) + '原文'); [Console]::Write([char]27 + '[31mANSI' + [char]27 + '[0m'); [Console]::Error.Write('keep stderr'); exit 7"
+  let archivedImage
   const f = await fixture(t, [
     () => [delta('开始'), shell('one', out, { timeoutMs: 600000, sandbox_permissions: 'require_escalated', justification: 'no wider' })],
     () => [delta('中间'), shell('two', "[Console]::Write('HEAD' + ('界' * 25000) + 'TAIL')")],
     () => [delta('看图'), call('image', 'read_image', { file_path: 'pixel.png' })],
     () => [delta('完成'), call('blocked', 'unrelated_scoped', {})],
     () => [delta('最终回复')],
-    () => [delta('第二轮')],
+    () => [delta('第二轮'), call('archived-image', 'read_image', { file_path: archivedImage })],
+    () => [delta('重新查看')],
     () => [delta('第三轮')],
   ])
   const { ctx, dir, agent, requests, errors } = f
   const executor = ctx.agentPresets.serviceFor(agent, 'shell')
   assert.equal(executor.resolve({ command: 'x' }).timeoutMs, 120_000)
   assert.equal(executor.resolve({ command: 'x', timeoutMs: 20_000_000 }).timeoutMs, 14_400_000)
-  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4z8AAAAMBAQCc479ZAAAAAElFTkSuQmCC', 'base64')
-  await writeFile(join(dir, 'pixel.png'), png)
-  const ref = await ctx.attachments.saveImage({ data: png, mediaType: 'image/png', fileName: 'pixel.png' })
-  agent.followup(user('第一条 原样  ', [{ type: 'image', attachment: ref }]))
+  await writeFile(join(dir, 'pixel.png'), pixel)
+  const ref = await ctx.attachments.saveImage({ data: pixel, mediaType: 'image/png', name: 'pixel.png' })
+  const data = Buffer.from([0xff, 0x00, 0x0d, 0x0a, 0x5c])
+  const file = await ctx.attachments.saveFile({ data, name: 'data.dat' })
+  const alias = await ctx.attachments.saveFile({ data, name: 'alias.bin' })
+  agent.followup(user('第一条 原样  ', [{ type: 'image', attachment: ref }, ...[file, alias].map(attachment => ({ type: 'file', attachment }))]))
   await agent.whenIdle()
   assert.deepEqual(errors, [])
   assert.equal(requests.length, 5)
@@ -196,39 +214,53 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   assert.doesNotMatch(inline, /\x1b|a{9000}|REWRITTEN/)
   assert.ok(Buffer.byteLength(inline) < 8192)
   const spill = allText(requests[2].messages).join('\n').match(/\[Full tool result: ([^\r\n]+)\]/g).at(-1).match(/: ([^\r\n]+)\]$/)[1]
-  assert.ok(spill.startsWith(join(dir, '.archived_context', 'tool-results')))
-  const full = await readFile(spill, 'utf8')
-  assert.ok(full.includes(`HEAD${'界'.repeat(25000)}TAIL`))
+  const archive = await archivePath(dir)
+  assert.equal(archive, join(dir, '.archived_context', createHash('sha256').update(agent.session.id).digest('hex')))
+  assert.equal(dirname(spill), archive)
+  assert.ok((await readFile(spill, 'utf8')).includes(`HEAD${'界'.repeat(25000)}TAIL`))
   assert.match(allText(requests[2].messages).join('\n'), /HEAD.*\n\[\d+ bytes omitted\]\n.*TAIL/)
-  const rawDir = join(dir, '.archived_context', 'tool-results', createHash('sha256').update(agent.session.id).digest('hex'))
-  const rawFiles = await Promise.all((await readdir(rawDir)).map(name => readFile(join(rawDir, name), 'utf8')))
-  const embedded = log => Buffer.from(log.match(/\[base64\]\n([\s\S]*?)\[\/base64\]/)[1], 'base64')
-  const stored = (await ctx.attachments.readImage(ref)).data
-  const rawImage = rawFiles.find(file => file.includes('Call ID: image\n'))
-  assert.deepEqual(embedded(rawImage), Buffer.from(stored))
-  assert.ok(rawImage.split('\n').filter(line => /^[\w+/=]{40,}$/.test(line)).every(line => line.length <= 76))
-  assert.ok(rawFiles.some(file => file.includes('keep stderr') && file.includes('\x1b[31mANSI')))
-  assert.ok(rawFiles.some(file => file.includes('Call ID: blocked\n')))
-  assert.ok(requests[3].messages.some(m => m.role === 'tool' && m.content.some(block => block.type === 'image')), JSON.stringify(requests[3].messages.at(-1)))
+  const before = await logged(dir)
+  assert.deepEqual(resultIds(before), ['one', 'two', 'image', 'blocked'])
+  assert.ok(before.find(e => e.callId === 'one').body.includes('require_escalated'))
+  assert.ok(before.some(e => e.body.includes('keep stderr') && e.body.includes('\x1b[31mANSI')))
+  const stored = Buffer.from((await ctx.attachments.readImage(ref)).data)
+  archivedImage = imagePath(before.find(e => e.callId === 'image').body)
+  assert.equal(dirname(archivedImage), join(archive, 'files'))
+  assert.match(basename(archivedImage), /^[a-f0-9]{64}\.png$/)
+  assert.deepEqual(await readFile(archivedImage), stored)
+  assert.ok(requests[3].messages.some(m => m.role === 'tool' && m.content.some(block => block.type === 'image')))
+  await rm(join(dir, 'pixel.png'))
   agent.followup(user('第二条'))
   await agent.whenIdle()
   assert.deepEqual(errors, [])
-  assert.deepEqual(allText(requests[5].messages.filter(m => m.source.kind !== 'runtime-context')).filter(s => !s.startsWith('[Earlier')), [sys, '第一条 原样  ', '开始', '中间', '看图', '完成', '最终回复', '第二条'])
+  assert.deepEqual(allText(requests[5].messages.filter(m => !['runtime-context', 'raw-mode-archive'].includes(m.source.kind))).filter(value => !value.startsWith('[File ')), [sys, '第一条 原样  ', '开始', '中间', '看图', '完成', '最终回复', '第二条'])
   assert.ok(!blocks(requests[5].messages).some(block => ['tool-call', 'reasoning', 'image'].includes(block.type)))
+  assert.deepEqual(notices(requests[5]), [`[Earlier tool calls and outputs archived in: ${archive}]`])
+  const reread = blocks(requests[6].messages.filter(m => m.toolCallId === 'archived-image')).find(block => block.type === 'image')
+  assert.ok(reread, 'native read_image must accept the archived binary after the original is removed')
+  assert.deepEqual(Buffer.from((await ctx.attachments.readImage(reread.attachment)).data), stored)
   const history = await logged(dir)
-  assert.ok(history.some(e => e.type === 'tool/call' && e.callId === 'one' && e.body.includes('require_escalated')))
-  await rm(rawDir, { recursive: true })
-  const offline = await logged(dir)
-  assert.deepEqual(embedded(offline.find(e => e.type === 'tool/result' && e.callId === 'image').body), Buffer.from(stored))
-  assert.deepEqual(embedded(offline.find(e => e.type === 'user/message' && e.body.includes('[image]')).body), Buffer.from(stored))
-  assert.ok(offline.find(e => e.callId === 'two' && e.type === 'tool/result').body.includes(`HEAD${'界'.repeat(25000)}TAIL`))
-  assert.ok(!offline.some(e => e.body.includes(spill)))
+  assert.deepEqual(history.filter(e => before.some(b => b.seq === e.seq)), before)
+  const attachments = history.find(e => e.kind === 'user').body
+  assert.equal(imagePath(attachments), archivedImage)
+  const filePaths = [...attachments.matchAll(/^\[file\] (.*) \(5 bytes; (?:data\.dat|alias\.bin)\)$/gm)].map(match => match[1])
+  assert.equal(filePaths.length, 2)
+  assert.equal(filePaths[0], filePaths[1])
+  assert.match(basename(filePaths[0]), /^[a-f0-9]{64}\.dat$/)
+  assert.deepEqual(await readFile(filePaths[0]), data)
+  assert.deepEqual((await readdir(join(archive, 'files'))).sort(), [basename(archivedImage), basename(filePaths[0])].sort())
+  assert.equal((await readdir(archive)).length, history.length + 1)
+  for (const { body } of history) {
+    assert.doesNotMatch(body, /\[\/?base64\]|<<<SEQ:|<<<END:/)
+    assert.ok(!body.includes(stored.toString('base64')))
+  }
   const replay = ctx.sessions.prepare('raw-mode-replay', { seed: agent.session.snapshotEvents() })
   assert.deepEqual(replay.deriveMessages(), agent.session.deriveMessages())
   agent.followup(user('第三条'))
   await agent.whenIdle()
+  assert.deepEqual(errors, [])
   assert.deepEqual(await logged(dir), history)
-  assert.equal(allText(requests[6].messages).filter(s => s.startsWith('[Earlier')).length, 1)
+  assert.deepEqual(notices(requests[7]), notices(requests[5]))
 })
 
 test('provider cache traffic calibrates pressure and a fold starts a fresh series', { timeout: 25_000 }, async t => {
@@ -259,8 +291,72 @@ test('provider cache traffic calibrates pressure and a fold starts a fresh serie
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
   assert.deepEqual(ids(f.requests[7]), [])
-  assert.deepEqual((await logged(f.dir)).filter(e => e.type === 'tool/result').map(e => e.callId), [1, 2, 3, 4, 5, 6].map(n => `batch-${n}`))
+  assert.deepEqual(resultIds(await logged(f.dir)), [1, 2, 3, 4, 5, 6].map(n => `batch-${n}`))
 })
+
+// High-entropy RGB rows keep the stored PNG large without relying on an external image tool.
+function largePng() {
+  const dimension = 1100
+  let bits = 1
+  const stride = 1 + dimension * 3
+  const rows = Buffer.alloc(dimension * stride)
+  for (let i = 0; i < rows.length; i++) {
+    if (i % stride === 0) continue
+    bits ^= bits << 13
+    bits ^= bits >>> 17
+    bits ^= bits << 5
+    rows[i] = bits & 255
+  }
+  const header = Buffer.alloc(13)
+  header.writeUInt32BE(dimension)
+  header.writeUInt32BE(dimension, 4)
+  header[8] = 8
+  header[9] = 2
+  const chunk = (type, data) => {
+    const bytes = Buffer.alloc(data.length + 12)
+    bytes.writeUInt32BE(data.length)
+    bytes.write(type, 4)
+    data.copy(bytes, 8)
+    bytes.writeUInt32BE(crc32(bytes.subarray(4, -4)), bytes.length - 4)
+    return bytes
+  }
+  return Buffer.concat([pixel.subarray(0, 8), chunk('IHDR', header), chunk('IDAT', deflateSync(rows)), chunk('IEND', Buffer.alloc(0))])
+}
+
+for (const [limit, picture, firstFold] of [['image count', () => pixel, 21], ['image bytes', largePng, 5]]) {
+  test(`${limit} safety valve folds only above the threshold and keeps the last two image steps`, { timeout: 25_000 }, async t => {
+    const f = await fixture(t, [
+      ...Array.from({ length: firstFold + 1 }, (_, i) => () => [delta(`image step ${i}`), call(`picture-${i}`, 'read_image', { file_path: 'image.png' })]),
+      () => [delta('finish')],
+    ], 1_000_000)
+    await writeFile(join(f.dir, 'image.png'), picture())
+    f.agent.followup(user('compare the images'))
+    await f.agent.whenIdle()
+    assert.deepEqual(f.errors, [])
+    assert.equal(f.requests.length, firstFold + 2)
+    const images = request => blocks(request.messages).filter(block => block.type === 'image')
+    const ids = request => request.messages.filter(message => message.role === 'tool').map(message => message.toolCallId)
+    for (let i = 1; i < firstFold; i++) {
+      const prefix = f.requests[i - 1].messages
+      assert.deepEqual(f.requests[i].messages.slice(0, prefix.length), prefix)
+      assert.equal(images(f.requests[i]).length, i)
+      assert.deepEqual(notices(f.requests[i]), [])
+    }
+    const storedBytes = images(f.requests[1])[0].attachment.bytes
+    assert.ok(storedBytes * (firstFold - 1) <= 16 * 1024 * 1024)
+    assert.equal(storedBytes * firstFold > 16 * 1024 * 1024, limit === 'image bytes')
+    const folded = f.requests[firstFold], last = f.requests[firstFold + 1]
+    assert.deepEqual(ids(folded), [`picture-${firstFold - 2}`, `picture-${firstFold - 1}`])
+    assert.equal(images(folded).length, 2)
+    assert.equal(notices(folded).length, 1)
+    assert.equal(allText(folded.messages).filter(value => value.startsWith('image step ')).length, firstFold)
+    assert.deepEqual(last.messages.slice(0, folded.messages.length), folded.messages)
+    assert.equal(images(last).length, 3)
+    assert.equal(f.agent.session.snapshotEvents().filter(e => e.type === 'request/header' && e.data.reason === 'series').length, 1)
+    assert.equal((await logged(f.dir)).length, firstFold + 1)
+    assert.equal((await readdir(join(await archivePath(f.dir), 'files'))).length, 1)
+  })
+}
 
 test('stop cancels native process tree and next input archives the interrupted step', { timeout: 25_000 }, async t => {
   const childScript = `
@@ -307,7 +403,7 @@ exit $child.ExitCode
   assert.deepEqual(f.errors, [])
   assert.ok(allText(f.requests[1].messages).includes('before stop'))
   assert.ok(!f.requests[1].messages.some(m => m.role === 'tool'))
-  assert.ok((await logged(f.dir)).some(e => e.type === 'tool/result' && e.callId === 'stop' && e.body.includes('partial output before stop')))
+  assert.ok((await logged(f.dir)).some(e => e.kind === 'pwsh' && e.callId === 'stop' && e.body.includes('partial output before stop')))
 })
 
 test('Start-Process defaults to the shell console and accepts explicit window options', { timeout: 15_000 }, async t => {
@@ -358,8 +454,9 @@ test('foreground deadlines kill rather than promote; closed stdin and native err
   assert.match(outputs[3], /run_in_background is disabled/)
 })
 
-test('cold session replay deduplicates archive lines and repairs a torn append', { timeout: 20_000 }, async t => {
-  const multiline = "1..6500 | ForEach-Object { \"行 $_\" }; '<<<END:777>>>'; '<<<SEQ:777 tool/result>>>'"
+test('cold replay reuses atomic step logs; directory search finds unescaped UTF-8 output', { timeout: 20_000 }, async t => {
+  const multiline = String.raw`1..6500 | ForEach-Object { "行 $_" }; '<literal>'; '\raw\path'; `
+    + '[Console]::Write("尾`r`n")'
   const f = await fixture(t, [
     () => [delta('before'), shell('before', multiline)],
     () => [delta('turn one')],
@@ -373,29 +470,36 @@ test('cold session replay deduplicates archive lines and repairs a torn append',
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
   const before = await logged(f.dir)
-  const output = before.find(e => e.type === 'tool/result' && e.callId === 'before').body
+  const log = before.find(e => e.callId === 'before')
+  const middle = before.find(e => e.callId === 'middle')
+  const { body: output } = log
+  assert.ok(output.includes(multiline))
   assert.match(output, /行 3499\r?\n行 3500\r?\n行 3501/)
   assert.ok(Buffer.byteLength(output) > 40 * 1024)
   assert.ok(!allText(f.requests[1].messages).some(text => text.includes('行 3500')))
-  const lines = execFileSync('rg', ['-n', '-C', '1', '--', '^行 3500\r?$', await archivePath(f.dir)], { encoding: 'utf8' })
+  const lines = execFileSync('rg', ['-n', '-C', '1', '-g', '*.log', '--', '^行 3500\r?$', await archivePath(f.dir)], { encoding: 'utf8' })
   assert.equal(lines.trim().split('\n').length, 3)
   assert.match(lines, /\d+:行 3500/)
-  assert.match(output, /^\\<<<END:777>>>\r?$/m)
-  assert.match(output, /^\\<<<SEQ:777 tool\/result>>>\r?$/m)
-  const seed = f.agent.session.snapshotEvents()
+  assert.match(output, /^<literal>\r?$/m)
+  assert.match(output, /^\\raw\\path\r?$/m)
+  assert.ok(output.includes('尾\r\n'))
+  assert.doesNotMatch(output, /<<<SEQ:|<<<END:/)
+  // Simulate failing just after rename, before recording the second log path.
+  const seed = f.agent.session.snapshotEvents().map(event => event.type === 'plugin:raw-mode/log' && event.data.path === middle.path
+    ? { ...event, type: 'plugin:raw-mode/test-ignored' } : event)
   const surface = f.agent.session.deriveMessages()
+  const lastWrite = new Date('2024-01-02T03:04:05Z')
+  await utimes(middle.path, lastWrite, lastWrite)
   await f.handle.dispose()
-  await appendFile(await archivePath(f.dir), '<<<SEQ:999 tool/result>>>\n' + '界\n'.repeat(10_000) + '<<<END:999>>>')
   const restored = await f.start(seed)
   assert.deepEqual(restored.agent.session.deriveMessages(), surface)
   restored.agent.followup(user('three'))
   await restored.agent.whenIdle()
   assert.deepEqual(f.errors, [])
   assert.deepEqual(allText(f.requests[4].messages).slice(-4), ['two', 'middle', 'turn two', 'three'])
-  const after = await logged(f.dir)
-  assert.deepEqual(after.slice(0, before.length), before)
-  assert.deepEqual(after.filter(e => e.type === 'tool/result').map(e => e.callId), ['before', 'middle'])
-  assert.equal(allText(f.requests[4].messages).filter(s => s.startsWith('[Earlier')).length, 1)
+  assert.deepEqual(await logged(f.dir), before)
+  assert.equal((await stat(middle.path)).mtimeMs, +lastWrite)
+  assert.equal(notices(f.requests[4]).length, 1)
 })
 
 test('archives follow the session workdir across workspace changes', { timeout: 20_000 }, async t => {
@@ -410,22 +514,22 @@ test('archives follow the session workdir across workspace changes', { timeout: 
   await mkdir(nextWorkspace)
   f.agent.followup(user('one'))
   await f.agent.whenIdle()
-  f.agent.followup(user('two'))
-  await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
   const original = await logged(f.dir)
-  assert.deepEqual(original.filter(e => e.type === 'tool/result').map(e => e.callId), ['initial'])
+  assert.deepEqual(resultIds(original), ['initial'])
   await assert.rejects(readdir(join(commandDir, '.archived_context')), { code: 'ENOENT' })
   await assert.rejects(readdir(join(f.profile, 'raw-mode', 'archive')), { code: 'ENOENT' })
   await f.ctx.workingDirectory.set(f.agent, nextWorkspace)
+  f.agent.followup(user('two'))
+  await f.agent.whenIdle()
+  assert.deepEqual(notices(f.requests[2]), [`[Earlier tool calls and outputs archived in: ${await archivePath(f.dir)}]`])
   f.agent.followup(user('three'))
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
   assert.deepEqual(await logged(f.dir), original)
-  assert.deepEqual((await logged(nextWorkspace)).filter(e => e.type === 'tool/result').map(e => e.callId), ['initial', 'moved'])
-  const path = await archivePath(nextWorkspace)
-  assert.deepEqual(allText(f.requests[4].messages.filter(m => m.source.kind === 'raw-mode-archive')),
-    [`[Earlier tool calls and outputs archived to: ${path}]`])
+  assert.deepEqual(resultIds(await logged(nextWorkspace)), ['moved'])
+  const oldPath = await archivePath(f.dir), newPath = await archivePath(nextWorkspace)
+  assert.deepEqual(notices(f.requests[4]), [`[Earlier tool calls and outputs archived in: ${oldPath}\n${newPath}]`])
 })
 
 test('one model step can batch native pwsh calls, but DSH runs them in order', { timeout: 15_000 }, async t => {

@@ -9,6 +9,8 @@ import { fullResultNotice, previewShell, shortenText } from './preview.js'
 
 const RECORD = 'plugin:raw-mode/archive'
 const MARKER = 'raw-mode-archive'
+const MAX_INLINE_IMAGES = 20
+const MAX_INLINE_IMAGE_BYTES = 16 * 1024 * 1024
 const TOOLS = new Set(['pwsh', 'read_image'])
 const PWSH_FIELDS = new Set(['command', 'timeoutMs', 'workdir'])
 const escalationHint = /\n\[sandbox: escalation available — retry this exact command once with sandbox_permissions \(the narrowest wider mode that suffices\) \+ justification; the approval prompt asks the user\](?=(?:\n\[(?:timed out after|stopped:|killed by signal:|exit code:) [^\n]*\])*$)/
@@ -111,6 +113,18 @@ function keepAfter(session, nodes) {
   return first
 }
 
+function imagePressure(messages) {
+  let count = 0, bytes = 0
+  for (const message of messages) {
+    for (const block of message?.content ?? []) {
+      if (block.type !== 'image') continue
+      bytes += block.attachment.bytes
+      if (++count > MAX_INLINE_IMAGES || bytes > MAX_INLINE_IMAGE_BYTES) return true
+    }
+  }
+  return false
+}
+
 function projectedTokens(ctx, messages, provider, model, header) {
   const pricing = ctx.llm.imageRequestPricing(provider, model)
   const images = pricing ? messages.flatMap(message => message.content.filter(block => block.type === 'image')) : []
@@ -146,7 +160,7 @@ function lastSample(session) {
 export async function fold(ctx, { agent: { session }, signal, modelSelection }, pending) {
   const nodes = session.surface.nodes.map(seq => [seq, session.deriveEventMessage(session.eventAt(seq))])
   const newInput = pending.some(human)
-  if (!newInput) {
+  if (!newInput && !imagePressure([...nodes.map(([, message]) => message), ...pending])) {
     const { provider, model } = modelSelection
     const prior = session.requestContext()
     const header = session.requestHeader()
@@ -163,11 +177,11 @@ export async function fold(ctx, { agent: { session }, signal, modelSelection }, 
   const through = (newInput ? session.seq : keepAfter(session, nodes)) - 1
   const shouldFold = nodes.some(([seq, message]) => seq <= through && retained(message) !== message)
   if (!shouldFold && !newInput) return false
-  const path = await archive(ctx.attachments, ctx.workingDirectory.get(session), session, through)
+  const directories = await archive(ctx.attachments, ctx.workingDirectory.get(session), session, through)
   signal.throwIfAborted()
   let noticeSeq
-  if (path) {
-    const notice = `[Earlier tool calls and outputs archived to: ${path}]`
+  if (directories.length) {
+    const notice = `[Earlier tool calls and outputs archived in: ${directories.join('\n')}]`
     const notices = nodes.filter(([, message]) => message?.source.kind === MARKER)
     const current = notices.at(-1)
     if (current?.[1].content[0]?.text !== notice) {

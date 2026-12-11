@@ -1,22 +1,20 @@
 {
   "name": "dsh-raw-mode",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "A Windows DeepSeek Harness preset with native tools and local history archives",
   "type": "module",
-  "main": "./index.js",
+  "main": "./src/index.js",
   "exports": {
-    ".": "./index.js",
-    "./icon": "./icon.svg",
+    ".": "./src/index.js",
+    "./icon": "./assets/icon.svg",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json"
   },
   "files": [
-    "index.js",
-    "archive.js",
-    "cordis.patch.yml",
-    "icon.svg",
-    "locale/*.json",
-    "preview.js"
+    "src/*.js",
+    "config/cordis.patch.yml",
+    "assets/icon.svg",
+    "locale/*.json"
   ],
   "scripts": {
     "test": "node --test"
@@ -47,7 +45,7 @@
   ],
   "dsh": {
     "bundle": {
-      "patch": "./cordis.patch.yml",
+      "patch": "./config/cordis.patch.yml",
       "platforms": [
         "win32"
       ]

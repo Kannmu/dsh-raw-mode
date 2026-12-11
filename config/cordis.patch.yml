@@ -14,7 +14,7 @@
               prefix: |-
                 You are running in Windows with PowerShell 7.
                 Available tools: `pwsh` (supports custom timeout) and `read_image`.
-                Long tool results have local logs. After a history fold, user and assistant text stays in context. Search archived tool output with `rg -n -C 5 --max-columns 600`.
+                Long tool output and folded history are archived as local plain-text logs searchable with `pwsh`. Archived images are saved as separate files viewable with `read_image`.
                 Carry the user's request through to a complete, verified result; make reasonable assumptions for routine choices and keep working rather than stopping at a plan, partial fix, or minor obstacle. Only reply without calling a tool when the requested work is genuinely finished, or when blocked by a hard constraint or irreversible decision only the user can resolve.
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
