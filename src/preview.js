@@ -3,7 +3,7 @@ import { StringDecoder } from 'node:string_decoder'
 import { stripVTControlCharacters } from 'node:util'
 
 // Leave room for the per-step log path and native exit/timeout/sandbox status.
-const BUDGET = 7 * 1024
+const BUDGET = 32 * 1024
 const plain = text => stripVTControlCharacters(text).replace(/[\x1b\x90\x98\x9b-\x9f]/g, '')
 export const fullResultNotice = path => `\n[Full tool result: ${path}]`
 const previewEdge = budget => Math.floor((budget - 40) / 2)

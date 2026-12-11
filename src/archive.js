@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { mkdir, open, readdir, rename, rm, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { dirname, extname, join } from 'node:path'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 
@@ -10,12 +11,12 @@ const writes = new Map()
 const imageExt = new Map([['image/png', '.png'], ['image/jpeg', '.jpg'], ['image/webp', '.webp'], ['image/gif', '.gif']])
 const binary = block => block.type === 'image' || block.type === 'file'
 const sha256 = value => createHash('sha256').update(value).digest('hex')
-const archiveDir = (workdir, session) => join(workdir, '.archived_context', sha256(session.id))
+const archiveDir = session => join(tmpdir(), 'dsh-raw-mode', sha256(session.id))
 
 function stateFor(session) {
   let state = states.get(session)
   if (!state) {
-    state = { logs: new Map(), files: new Map(), through: -1, directories: new Set() }
+    state = { logs: new Map(), shells: new Map(), files: new Map(), through: -1, directories: new Set() }
     for (const { type, data } of session.snapshotEvents()) {
       if (type === LOG) state.logs.set(data.seq, data.path)
       // Preserve references from older journals without copying their full results.
@@ -37,7 +38,6 @@ async function writeOnce(path, chunks) {
       const file = await open(temporary, 'wx', 0o600)
       try {
         await file.writeFile(chunks)
-        await file.sync()
       } finally { await file.close() }
       await rename(temporary, path)
     } catch (error) {
@@ -143,29 +143,30 @@ async function saveLog(session, dir, seq, name, chunks) {
   return state.logs.get(seq)
 }
 
-export function saveResult(attachments, workdir, session, call, result, shell, event) {
-  const dir = archiveDir(workdir, session)
+export function saveResult(attachments, session, call, result, shell, event) {
+  const dir = archiveDir(session)
   const seq = call?.seq ?? event.seq
   const name = call?.data.name ?? 'tool'
   return saveLog(session, dir, seq, /^[a-z0-9_-]{1,64}$/i.test(name) ? name : 'tool',
     renderResult(attachments, stateFor(session), dir, call, result, shell))
 }
 
-function saveResultEvent(attachments, workdir, session, event) {
-  const { turn, step, message, error, meta } = event.data
-  const callSeq = event.sourceEventSeqs?.[0]
-  const call = callSeq === undefined ? undefined : session.eventAt(callSeq)
-  const path = stateFor(session).logs.get(call?.type === 'tool/call' ? callSeq : event.seq)
-  if (path) return path
-  return saveResult(attachments, workdir, session, call?.type === 'tool/call' ? call : undefined,
-    { ...message, turn, step, time: event.time, error, meta }, undefined, event)
+// Keep raw streams (including partial output on abort) until the session folds.
+export function rememberShell(session, call, shell) {
+  stateFor(session).shells.set(call.seq, shell)
 }
 
-// Captures refusals and cancelled-before-dispatch results that bypass post-execute.
-export async function saveUncaptured(attachments, workdir, session, from) {
-  for (const event of session.snapshotEvents(from)) {
-    if (event.type === 'tool/result') await saveResultEvent(attachments, workdir, session, event)
-  }
+async function saveResultEvent(attachments, session, event) {
+  const { turn, step, message, error, meta } = event.data
+  const callSeq = event.sourceEventSeqs?.[0]
+  const source = callSeq === undefined ? undefined : session.eventAt(callSeq)
+  const call = source?.type === 'tool/call' ? source : undefined
+  const state = stateFor(session)
+  const seq = call?.seq ?? event.seq
+  const path = state.logs.get(seq) ?? await saveResult(attachments, session, call,
+    { ...message, turn, step, time: event.time, error, meta }, state.shells.get(seq), event)
+  state.shells.delete(seq)
+  return path
 }
 
 async function* renderAttachments(attachments, state, dir, message, time) {
@@ -175,13 +176,13 @@ async function* renderAttachments(attachments, state, dir, message, time) {
   }
 }
 
-export async function archive(attachments, workdir, session, through) {
+export async function archive(attachments, session, through) {
   const state = stateFor(session)
-  const dir = archiveDir(workdir, session)
+  const dir = archiveDir(session)
   if (through > state.through) {
     for (const event of session.snapshotEvents(state.through + 1, through + 1)) {
       let path
-      if (event.type === 'tool/result') path = await saveResultEvent(attachments, workdir, session, event)
+      if (event.type === 'tool/result') path = await saveResultEvent(attachments, session, event)
       else if (event.type === 'user/message' || event.type === 'assistant/message') {
         const message = event.data.message ?? event.data
         if (message.content.some(binary)) {

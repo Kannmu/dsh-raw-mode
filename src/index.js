@@ -4,7 +4,7 @@ import SandboxPwshExecutor from '@deepseek-ai/dsh-pwsh-sandbox'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 import { estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
 import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
-import { archive, saveResult, saveUncaptured } from './archive.js'
+import { archive, rememberShell, saveResult } from './archive.js'
 import { fullResultNotice, previewShell, shortenText } from './preview.js'
 
 const RECORD = 'plugin:raw-mode/archive'
@@ -12,36 +12,45 @@ const MARKER = 'raw-mode-archive'
 const MAX_INLINE_IMAGES = 20
 const MAX_INLINE_IMAGE_BYTES = 16 * 1024 * 1024
 const TOOLS = new Set(['pwsh', 'read_image'])
-const PWSH_FIELDS = new Set(['command', 'timeoutMs', 'workdir'])
 const escalationHint = /\n\[sandbox: escalation available — retry this exact command once with sandbox_permissions \(the narrowest wider mode that suffices\) \+ justification; the approval prompt asks the user\](?=(?:\n\[(?:timed out after|stopped:|killed by signal:|exit code:) [^\n]*\])*$)/
 const human = message => message?.source?.kind === 'user'
 const nativeContext = message => message.source.kind === 'agent-instructions' || message.source.kind === 'runtime-context'
 const admitted = message => human(message) || nativeContext(message)
 
-const pwshDescription = 'Run PowerShell 7 with -NoProfile and closed stdin in the foreground. Long output is previewed and archived. Verify absolute targets before moving or deleting. Do not bypass sandbox denials.'
+const pwshDescription = 'Run PowerShell 7 (-NoProfile, closed stdin). Long outputs are previewed and archived.'
+const maxTimeoutSeconds = config => Math.floor(config.maxTimeoutMs.get() / 1000)
 
 function describePwsh(schema, config) {
-  const max = config.maxTimeoutMs.get()
-  const descriptions = {
-    command: 'PowerShell code to execute.',
-    timeoutMs: `Deadline in milliseconds. Defaults to ${Math.min(config.timeoutMs.get(), max)}; capped at ${max}. Kills the command on expiry.`,
-    workdir: 'Use instead of cd. Defaults to the session directory; relative paths resolve there.',
+  const maximum = maxTimeoutSeconds(config)
+  const defaultSeconds = Math.min(config.timeoutMs.get(), config.maxTimeoutMs.get()) / 1000
+  const parameters = {
+    ...schema.parameters,
+    properties: {
+      command: { ...schema.parameters.properties.command, description: 'PowerShell code to execute.' },
+      timeout_s: {
+        type: 'integer', minimum: 1, maximum,
+        description: `Deadline in seconds (1–${maximum}). Pass only to override the default of ${defaultSeconds} seconds.`,
+      },
+    },
+    required: ['command'],
   }
-  const { parameters } = schema
-  const properties = Object.fromEntries(Object.entries(parameters.properties)
-    .filter(([name]) => PWSH_FIELDS.has(name))
-    .map(([name, parameter]) => [name, { ...parameter, description: descriptions[name] }]))
-  const required = parameters.required?.filter(name => PWSH_FIELDS.has(name))
-  return { ...schema, description: pwshDescription, parameters: { ...parameters, properties, ...(required && { required }) } }
+  return { ...schema, description: pwshDescription, parameters }
 }
 function hasEscalationArgs(exec) {
   return exec.name === 'pwsh' && exec.arguments !== null && typeof exec.arguments === 'object'
     && (Object.hasOwn(exec.arguments, 'sandbox_permissions') || Object.hasOwn(exec.arguments, 'justification'))
 }
 
-function preparePwshArgs(exec) {
+function preparePwshArgs(exec, config) {
   if (exec.name !== 'pwsh' || !exec.arguments || typeof exec.arguments !== 'object' || Array.isArray(exec.arguments)) return
-  const { sandbox_permissions: _mode, justification: _reason, ...args } = exec.arguments
+  const { sandbox_permissions: _mode, justification: _reason, workdir: _dir, timeoutMs: _ms, timeout_s, ...args } = exec.arguments
+  if (timeout_s !== undefined) {
+    const max = maxTimeoutSeconds(config)
+    if (!Number.isInteger(timeout_s) || timeout_s < 1 || timeout_s > max) {
+      return { kind: 'deny', reason: `timeout_s must be an integer from 1 to ${max} seconds` }
+    }
+    args.timeoutMs = Math.round(timeout_s * 1000)
+  }
   // The host's native tool still validates this private display field. It is absent from the request schema and journaled model arguments.
   exec.arguments = Object.freeze({ ...args, description: 'PowerShell' })
 }
@@ -54,11 +63,11 @@ function toolCallEvent(session, exec) {
   }
 }
 
-function compactContent(content, path) {
+function compactContent(content) {
   return content.map(block => {
     if (block.type !== 'text') return block
     const text = shortenText(block.text)
-    return text === block.text ? block : { ...block, text: text + fullResultNotice(path) }
+    return text === block.text ? block : { ...block, text }
   })
 }
 
@@ -172,12 +181,12 @@ export async function fold(ctx, { agent: { session }, signal, modelSelection }, 
     const sample = sameModel ? lastSample(session) : undefined
     const additions = nodes.filter(([seq]) => !sample || seq >= sample.seq).map(([, message]) => message).filter(Boolean)
     const estimated = projectedTokens(ctx, [...additions, ...pending], provider, model, sample ? undefined : header)
-    if ((sample?.tokens ?? 0) + estimated + reserve < window * 0.75) return false
+    if ((sample?.tokens ?? 0) + estimated + reserve < window * 0.85) return false
   }
   const through = (newInput ? session.seq : keepAfter(session, nodes)) - 1
   const shouldFold = nodes.some(([seq, message]) => seq <= through && retained(message) !== message)
   if (!shouldFold && !newInput) return false
-  const directories = await archive(ctx.attachments, ctx.workingDirectory.get(session), session, through)
+  const directories = await archive(ctx.attachments, session, through)
   signal.throwIfAborted()
   let noticeSeq
   if (directories.length) {
@@ -199,7 +208,7 @@ export async function fold(ctx, { agent: { session }, signal, modelSelection }, 
 }
 
 export default class RawMode extends SandboxPwshExecutor {
-  static inject = [...SandboxPwshExecutor.inject, 'sessions', 'tools', 'llm', 'tokenMeter', 'workingDirectory', 'attachments']
+  static inject = [...SandboxPwshExecutor.inject, 'sessions', 'tools', 'llm', 'tokenMeter', 'attachments']
   #stop = new AbortController()
   #running = new Set()
   #shellScope = new AsyncLocalStorage()
@@ -215,13 +224,8 @@ export default class RawMode extends SandboxPwshExecutor {
     ctx.tools.restrict([...TOOLS].every(name => inherited.includes(name))
       ? { allow: [...TOOLS] } : { deny: inherited.filter(name => !TOOLS.has(name)) })
     ctx.tools.setExecutor(new class extends NativeToolExecutor {
-      async execute(input) {
-        const session = input.log && input.agent?.session
-        const from = session?.seq
-        try { return await super.execute({ ...input, maxParallelToolCalls: 1 }) }
-        finally {
-          if (session) await saveUncaptured(ctx.attachments, ctx.workingDirectory.get(session), session, from)
-        }
+      execute(input) {
+        return super.execute({ ...input, maxParallelToolCalls: 1 })
       }
 
       describe(tools) {
@@ -238,7 +242,7 @@ export default class RawMode extends SandboxPwshExecutor {
       const changed = await fold(ctx, payload, messages)
       return { ...decision, messages, ...(changed && { startsRequestSeries: true }) }
     }, { prepend: true })
-    ctx.on('tools/pre-execute', (exec, next) => { preparePwshArgs(exec); return next() }, { prepend: true })
+    ctx.on('tools/pre-execute', (exec, next) => preparePwshArgs(exec, config) ?? next(), { prepend: true })
     // Guards run after pre-execute, so another listener cannot reintroduce an escalation.
     ctx.tools.guard(exec => hasEscalationArgs(exec) ? 'Raw Mode uses the standing sandbox policy' : undefined)
     const shellResults = new WeakMap()
@@ -249,10 +253,13 @@ export default class RawMode extends SandboxPwshExecutor {
       const session = exec.agent?.session
       const call = session && toolCallEvent(session, exec)
       const shell = shellResults.get(exec)
-      const path = call && await saveResult(ctx.attachments, ctx.workingDirectory.get(session), session, call, result, shell)
+      const saveFullResult = () => saveResult(ctx.attachments, session, call, result, shell)
       if (!result.isError && shell && result.value.kind === 'foreground') {
         const { stdout, stderr, shortened } = await previewShell(shell)
-        if (path && shortened) (stderr.text ? stderr : stdout).text += fullResultNotice(path)
+        if (call) {
+          if (shortened) (stderr.text ? stderr : stdout).text += fullResultNotice(await saveFullResult())
+          else rememberShell(session, call, shell)
+        }
         const value = { ...result.value, stdout, stderr }
         if (value.sandbox?.denied) {
           const tool = ctx.tools.get('pwsh', exec.agent)
@@ -263,9 +270,16 @@ export default class RawMode extends SandboxPwshExecutor {
         // An explicit value keeps outer save-token middleware from reprocessing the preview.
         return { kind: 'accept', value }
       }
-      const content = path ? compactContent(result.content, path) : result.content
+      const content = call ? compactContent(result.content) : result.content
+      const shortened = content.some((block, i) => block !== result.content[i])
+      if (shortened) {
+        const notice = fullResultNotice(await saveFullResult())
+        for (const [i, block] of content.entries()) {
+          if (block !== result.content[i]) block.text += notice
+        }
+      } else if (call && shell) rememberShell(session, call, shell)
       if (result.isError) return { kind: 'block', feedback: content, info: result.error?.info, additionalContexts: result.additionalContexts }
-      if (content.some((block, i) => block !== result.content[i])) return { kind: 'accept', content }
+      if (shortened) return { kind: 'accept', content }
       return { kind: 'accept', value: result.value }
     }, { prepend: true })
     ctx.on('agent/request-error', ({ failure }, next) => failure.code === 'IMAGE_OFFLOAD_REQUIRED' ? Promise.resolve(undefined) : next(), { prepend: true })
