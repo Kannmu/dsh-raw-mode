@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { constants } from 'node:fs'
-import { mkdir, open } from 'node:fs/promises'
+import { lstat, mkdir, open } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 const cursors = new WeakMap()
@@ -71,11 +72,12 @@ async function recoverArchive(file) {
   return { last: -1, position: 0 }
 }
 
-export async function archive(workdir, session, through) {
-  const dir = join(workdir, '.archived_context')
+export async function archive(session, through) {
+  // TEMP may be shared across users on Unix. Never follow a pre-existing directory link.
+  const uid = process.getuid?.()
+  const dir = join(tmpdir(), uid === undefined ? 'dsh-raw-mode-archives' : 'dsh-raw-mode-archives-' + uid)
   const path = join(dir, `${createHash('sha256').update(session.id).digest('hex')}.log`)
-  const previous = cursors.get(session)
-  const cached = previous?.path === path ? previous : undefined
+  const cached = cursors.get(session)
   const entries = []
   for (let seq = (cached?.last ?? -1) + 1; seq <= through; seq++) {
     const record = renderRecord(session.eventAt(seq))
@@ -83,8 +85,12 @@ export async function archive(workdir, session, through) {
   }
   if (!entries.length) return cached?.path
   await mkdir(dir, { recursive: true, mode: 0o700 })
+  const directory = await lstat(dir)
+  if (!directory.isDirectory() || (uid !== undefined && (directory.uid !== uid || (directory.mode & 0o077)))) {
+    throw new Error('Raw Mode needs a private temporary directory: ' + dir)
+  }
   // Windows append-only descriptors cannot truncate a torn write. The session driver is the only writer.
-  const file = await open(path, constants.O_RDWR | constants.O_CREAT, 0o600)
+  const file = await open(path, constants.O_RDWR | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600)
   try {
     cursors.delete(session)
     const recovered = cached ?? await recoverArchive(file)
@@ -98,7 +104,7 @@ export async function archive(workdir, session, through) {
         position += bytesWritten
       }
     }
-    await file.sync()
+    if (position !== recovered.position) await file.sync()
     cursors.set(session, { path, last: Math.max(recovered.last, through), position })
     return path
   } finally { await file.close() }

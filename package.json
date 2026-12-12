@@ -1,7 +1,7 @@
 {
   "name": "dsh-raw-mode",
-  "version": "0.3.0",
-  "description": "A DeepSeek Harness preset with native shell and image tools and local history archives",
+  "version": "0.4.0",
+  "description": "A DeepSeek Harness preset with native shell, image and user question tools and temporary session archives",
   "type": "module",
   "main": "./index.js",
   "exports": {
@@ -25,15 +25,17 @@
     "registry": "https://registry.npmjs.org/"
   },
   "engines": {
-    "dsh": "0.2.2-rc.5"
+    "dsh": ">=0.2.2-rc.5"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-bash-sandbox": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-llm": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-pwsh-sandbox": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-session": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-token-meter": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-tool-executor-native": "0.2.2-rc.5"
+    "@deepseek-ai/dsh-bash-sandbox": ">=0.2.2-rc.5 || >=0.2.3-0 || >=0.3.0-0",
+    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5 || >=0.2.3-0 || >=0.3.0-0",
+    "@deepseek-ai/dsh-pwsh-sandbox": ">=0.2.2-rc.5 || >=0.2.3-0 || >=0.3.0-0",
+    "@deepseek-ai/dsh-session": ">=0.2.2-rc.5 || >=0.2.3-0 || >=0.3.0-0",
+    "@deepseek-ai/dsh-session-store": ">=0.2.2-rc.5 || >=0.2.3-0 || >=0.3.0-0",
+    "@deepseek-ai/dsh-token-meter": ">=0.2.2-rc.5 || >=0.2.3-0 || >=0.3.0-0",
+    "@deepseek-ai/dsh-tool-executor-native": ">=0.2.2-rc.5 || >=0.2.3-0 || >=0.3.0-0",
+    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.5 || >=0.2.3-0 || >=0.3.0-0"
   },
   "repository": {
     "type": "git",
@@ -73,9 +75,20 @@
     "@deepseek-ai/dsh-shell-env": "0.2.2-rc.5",
     "@deepseek-ai/dsh-subprocess-local": "0.2.2-rc.5",
     "@deepseek-ai/dsh-token-meter": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-tool-ask-user": "0.2.2-rc.5",
     "@deepseek-ai/dsh-tool-bash": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-tool-executor-native": "0.2.2-rc.5",
     "@deepseek-ai/dsh-tool-fs": "0.2.2-rc.5",
     "@deepseek-ai/dsh-tool-pwsh": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-tools": "0.2.2-rc.5"
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-user-questions": "0.2.2-rc.5"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-session-store": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-tool-executor-native": {
+      "optional": true
+    }
   }
 }

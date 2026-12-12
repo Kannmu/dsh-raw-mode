@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { appendFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
@@ -13,13 +13,13 @@ import group from '@deepseek-ai/cordis-plugin-group'
 import AgentPreset from '@deepseek-ai/dsh-agent-preset'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import AgentPresets from '@deepseek-ai/dsh-agent-preset-registry'
-import { assertBundlePlatform, loadOverlayPatches } from '@deepseek-ai/dsh-app-boot'
+import { assertBundlePlatform, evaluatePluginCompatibility, loadOverlayPatches } from '@deepseek-ai/dsh-app-boot'
 import LocalAttachments from '@deepseek-ai/dsh-attachment-local'
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import * as piAi from '@deepseek-ai/dsh-llm-pi-ai'
 import Sandbox from '@deepseek-ai/dsh-sandbox-local'
 import SandboxPolicy, { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
-import { appendPluginRecord } from '@deepseek-ai/dsh-session'
+import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import { ShellEnvRegistry } from '@deepseek-ai/dsh-shell-env'
 import Subprocess from '@deepseek-ai/dsh-subprocess-local'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
@@ -53,6 +53,7 @@ async function fixture(t, steps, window = 100_000, endpoint, api = 'openai-compl
         if (value === undefined) delete process.env[key]
         else process.env[key] = value
       }
+      await rm(archivePath(dir), { force: true })
       await rm(dir, { recursive: true, force: true })
     }
   })
@@ -65,6 +66,7 @@ async function fixture(t, steps, window = 100_000, endpoint, api = 'openai-compl
   await ctx.plugin(SandboxPolicy, { mode: 'danger-full-access' })
   await ctx.plugin(ShellEnvRegistry, { dshHome: dir })
   await ctx.plugin(TokenMeter)
+  await ctx.plugin(UserQuestions)
   await ctx.plugin(AgentPresets, { default: 'raw-mode' })
   await ctx.plugin(AgentPreset, row.config)
   const roster = await ctx.agentPresets.list()
@@ -101,7 +103,7 @@ async function fixture(t, steps, window = 100_000, endpoint, api = 'openai-compl
   }())
   await mountAgentLoopTestHarness(ctx)
   const start = seed => ctx.agentLoop.createAgent(ctx, {
-    sessionId: 'raw-mode-test', seed, meta: { cwd: dir }, agentOptions: { provider: 'fixture', model: 'fixture' },
+    sessionId: basename(dir), seed, meta: { cwd: dir }, agentOptions: { provider: 'fixture', model: 'fixture' },
     async setup(agentCtx) {
       await ctx.agentPresets.mount(agentCtx, 'raw-mode')
       agentCtx.tools.register(defineTool({ name: 'unrelated_scoped', description: 'Must not be used', parameters: {}, output: { schema: { type: 'string' }, render: (_args, value) => [text(value)] }, execute() { unrelated++; return 'unreachable' } }))
@@ -111,16 +113,13 @@ async function fixture(t, steps, window = 100_000, endpoint, api = 'openai-compl
   return { ctx, dir, profile, agent: handle.agent, handle, start, requests, errors, unrelated: () => unrelated }
 }
 
-async function archivePath(dir) {
-  const archiveDir = join(dir, '.archived_context')
-  const files = await readdir(archiveDir)
-  const [file] = files.filter(file => file.endsWith('.log'))
-  assert.ok(file, 'expected a multiline archive')
-  return join(archiveDir, file)
+function archivePath(dir) {
+  const name = windows ? 'dsh-raw-mode-archives' : 'dsh-raw-mode-archives-' + process.getuid()
+  return join(tmpdir(), name, createHash('sha256').update(basename(dir)).digest('hex') + '.log')
 }
 
 async function logged(dir) {
-  const archive = await readFile(await archivePath(dir), 'utf8')
+  const archive = await readFile(archivePath(dir), 'utf8')
   const records = [...archive.matchAll(/^<<<SEQ:(\d+) ([a-z/]+)>>>\n([\s\S]*?)\n<<<END:\1>>>\n/gm)]
   assert.equal(records.map(match => match[0]).join(''), archive)
   assert.equal(new Set(records.map(match => match[1])).size, records.length)
@@ -134,13 +133,61 @@ test('bundle selects exactly one matching shell and prompt per host', () => {
     assertBundlePlatform(manifest.dsh.bundle.platforms, platform)
     const plugins = interpolate({ process: { platform } }, row.config.plugins)
     const { prefix } = plugins.find(p => p.id === 'persona').config
-    assert.ok(prefix.startsWith(`You are running in ${system}.\nAvailable tools: \`${name}\` (supports custom timeout) and \`read_image\`.`))
+    assert.ok(prefix.startsWith(`You are running in ${system}.\nAvailable tools: \`${name}\` (supports custom timeout), \`read_image\`, and \`ask_user_question\``))
     assert.ok(prefix.includes(`read or search the archived log file via \`${name}\`.`))
     assert.doesNotMatch(prefix, platform === 'win32' ? /bash/i : /pwsh|PowerShell|Windows/)
     const active = plugins.find(p => p.id === 'raw-shell').config.filter(p => !p.disabled)
     assert.deepEqual(active.map(p => p.name), [manifest.name, `@deepseek-ai/dsh-tool-${name}`])
     assert.deepEqual(active[1].config, { enableRunInBackground: false, promoteOnTimeout: false })
   }
+})
+
+test('DSH accepts the minimum, newer previews and stable versions', () => {
+  assert.ok(evaluatePluginCompatibility(manifest, {}, '0.2.2-rc.4'))
+  for (const version of ['0.2.2-rc.5', '0.2.2', '0.2.3-alpha.4', '0.2.3', '0.3.0-rc.1', '0.3.0']) {
+    assert.equal(evaluatePluginCompatibility(manifest, {}, version), undefined)
+  }
+})
+
+test('minimal questions use the native user question service and archive answers', { timeout: 15_000 }, async t => {
+  const questions = [
+    { id: 'target', question: 'Where?', options: [{ label: 'macOS' }, { label: 'Linux' }], multi_select: true },
+    { id: 'name', question: 'Name?' },
+    { id: 'extra', question: 'Anything else?' },
+  ]
+  const answers = [
+    { id: 'target', selected: ['macOS', 'Linux'] },
+    { id: 'name', selected: [], custom: '测试' },
+    { id: 'extra', selected: [] },
+  ]
+  const f = await fixture(t, [
+    () => [call('ask', 'ask_user_question', { questions })], () => [delta('received')], () => [delta('done')],
+  ])
+  const received = []
+  f.ctx.on('user-questions/request', async request => {
+    received.push(request)
+    return { answers }
+  })
+  f.agent.followup(user('ask'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  const schema = f.requests[0].tools.find(tool => tool.name === 'ask_user_question')
+  assert.ok(schema.description.length < 100)
+  assert.deepEqual(Object.keys(schema.parameters.properties), ['questions'])
+  const item = schema.parameters.properties.questions.items
+  assert.deepEqual(item.required, ['id', 'question'])
+  assert.deepEqual(Object.keys(item.properties).sort(), ['id', 'multi_select', 'options', 'question'])
+  assert.deepEqual(Object.keys(item.properties.options.items.properties), ['label'])
+  const result = f.requests[1].messages.find(message => message.role === 'tool')
+  assert.deepEqual(JSON.parse(allText([result])[0]), { answers })
+  assert.equal(received.length, 1)
+  assert.equal(received[0].agent, f.agent)
+  assert.equal(received[0].questions[0].multiSelect, true)
+  f.agent.followup(user('next'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  assert.ok(!f.requests[2].messages.some(message => message.role === 'tool'))
+  assert.ok((await logged(f.dir)).some(event => event.callId === 'ask' && event.body.includes('测试')))
 })
 
 test('stale escalation fields cannot override the standing session policy', { timeout: 15_000 }, async t => {
@@ -202,12 +249,12 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   const sys = interpolate({ process }, row.config.plugins[0].config).prefix
   for (let i = 0; i < 5; i++) {
     const { messages, tools } = requests[i]
-    assert.deepEqual(tools.map(tool => tool.name).sort(), [shellName, 'read_image'])
+    assert.deepEqual(tools.map(tool => tool.name).sort(), ['ask_user_question', shellName, 'read_image'])
     const schema = tools.find(tool => tool.name === shellName)
     const native = ctx.tools.get(shellName, agent)
     assert.deepEqual(Object.keys(schema.parameters.properties).sort(), ['command', 'description', 'timeoutMs', 'workdir'])
     assert.equal(schema.parameters.properties.command.description, windows ? 'PowerShell code to execute.' : 'Bash code to execute.')
-    assert.ok(schema.description.length < native.description.length / 3)
+    assert.ok(schema.description.length < 240)
     assert.match(schema.description, /fresh foreground process with closed stdin/)
     assert.match(schema.parameters.properties.timeoutMs.description, /120000.*14400000/)
     const withoutProse = schema => ({ ...schema, properties: Object.fromEntries(Object.entries(schema.properties).map(([k, { description, ...constraints }]) => [k, constraints])) })
@@ -234,12 +281,15 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   assert.ok(history.some(e => e.type === 'tool/call' && e.callId === 'one' && e.body.includes('require_escalated')))
   assert.ok(history.some(e => e.type === 'tool/result' && e.body.includes('[image]')))
   assert.ok(history.some(e => e.type === 'user/message' && e.body.includes('[image]')))
-  const replay = ctx.sessions.prepare('raw-mode-replay', { seed: agent.session.snapshotEvents() })
-  assert.deepEqual(replay.deriveMessages(), agent.session.deriveMessages())
   agent.followup(user('第三条'))
   await agent.whenIdle()
   assert.deepEqual(await logged(dir), history)
   assert.equal(allText(requests[6].messages).filter(s => s.startsWith('[Earlier')).length, 1)
+  const seed = agent.session.snapshotEvents()
+  const surface = agent.session.deriveMessages()
+  await f.handle.dispose()
+  const replay = await f.start(seed)
+  assert.deepEqual(replay.agent.session.deriveMessages(), surface)
 })
 
 test('75% pressure uses the projected history through consecutive folds', { timeout: 25_000 }, async t => {
@@ -384,7 +434,7 @@ test('cold session replay deduplicates archive lines and repairs a torn append',
   const seed = f.agent.session.snapshotEvents()
   const surface = f.agent.session.deriveMessages()
   await f.handle.dispose()
-  await appendFile(await archivePath(f.dir), '<<<SEQ:999 tool/result>>>\n' + '界\n'.repeat(10_000) + '<<<END:999>>>')
+  await appendFile(archivePath(f.dir), '<<<SEQ:999 tool/result>>>\n' + '界\n'.repeat(10_000) + '<<<END:999>>>')
   const restored = await f.start(seed)
   assert.deepEqual(restored.agent.session.deriveMessages(), surface)
   restored.agent.followup(user('three'))
@@ -397,43 +447,7 @@ test('cold session replay deduplicates archive lines and repairs a torn append',
   assert.equal(allText(f.requests[4].messages).filter(s => s.startsWith('[Earlier')).length, 1)
 })
 
-test('a resumed legacy session rebuilds its archive before any new tool call', { timeout: 20_000 }, async t => {
-  const f = await fixture(t, [
-    () => [delta('before'), shell('legacy', "echo 'legacy output'")], () => [delta('first answer')],
-    () => [delta('second answer')],
-  ])
-  f.agent.followup(user('one'))
-  await f.agent.whenIdle()
-  const { session } = f.agent
-  const dir = join(f.profile, 'raw-mode', 'archive')
-  const basename = createHash('sha256').update(session.id).digest('hex')
-  const legacy = join(dir, `${basename}.jsonl`)
-  const contents = session.snapshotEvents().filter(event => event.type === 'tool/call' || event.type === 'tool/result')
-    .map(event => `${JSON.stringify(event)}\n`).join('')
-  await mkdir(dir, { recursive: true })
-  await writeFile(legacy, contents)
-  const through = session.seq - 1
-  session.append('user/message', createUserMessage({
-    source: { kind: 'raw-mode-archive' }, content: [text(`[Earlier tool calls and outputs archived to: ${legacy}]`)],
-  }), { surfaceOp: 'append' })
-  appendPluginRecord(session, 'plugin:raw-mode/archive', { through })
-  const seed = session.snapshotEvents()
-  await f.handle.dispose()
-  const restored = await f.start(seed)
-  restored.agent.followup(user('two'))
-  await restored.agent.whenIdle()
-  assert.deepEqual(f.errors, [])
-  assert.ok(!blocks(f.requests[2].messages).some(block => block.type === 'tool-call'))
-  assert.equal(await readFile(legacy, 'utf8'), contents)
-  assert.deepEqual((await logged(f.dir)).filter(e => e.type === 'tool/result').map(e => e.callId), ['legacy'])
-  const notices = allText(f.requests[2].messages.filter(m => m.source.kind === 'raw-mode-archive'))
-  const path = await archivePath(f.dir)
-  assert.deepEqual(notices, [`[Earlier tool calls and outputs archived to: ${path}]`])
-  const replay = f.ctx.sessions.prepare('migrated-replay', { seed: restored.agent.session.snapshotEvents() })
-  assert.deepEqual(allText(replay.deriveMessages().filter(m => m.source.kind === 'raw-mode-archive')), notices)
-})
-
-test('archives follow the session workdir across workspace changes', { timeout: 20_000 }, async t => {
+test('TEMP archive survives workspace changes', { timeout: 20_000 }, async t => {
   const f = await fixture(t, [
     () => [shell('initial', "echo 'from a command subdirectory'", { workdir: 'command-dir' })], () => [delta('first answer')],
     () => [shell('moved', "echo 'from the new workspace'")], () => [delta('second answer')],
@@ -452,13 +466,14 @@ test('archives follow the session workdir across workspace changes', { timeout: 
   assert.deepEqual(original.filter(e => e.type === 'tool/result').map(e => e.callId), ['initial'])
   await assert.rejects(readdir(join(commandDir, '.archived_context')), { code: 'ENOENT' })
   await assert.rejects(readdir(join(f.profile, 'raw-mode', 'archive')), { code: 'ENOENT' })
+  await assert.rejects(readdir(join(f.dir, '.archived_context')), { code: 'ENOENT' })
   await f.ctx.workingDirectory.set(f.agent, nextWorkspace)
   f.agent.followup(user('three'))
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
-  assert.deepEqual(await logged(f.dir), original)
-  assert.deepEqual((await logged(nextWorkspace)).filter(e => e.type === 'tool/result').map(e => e.callId), ['initial', 'moved'])
-  const path = await archivePath(nextWorkspace)
+  await assert.rejects(readdir(join(nextWorkspace, '.archived_context')), { code: 'ENOENT' })
+  assert.deepEqual((await logged(f.dir)).filter(e => e.type === 'tool/result').map(e => e.callId), ['initial', 'moved'])
+  const path = archivePath(f.dir)
   assert.deepEqual(allText(f.requests[4].messages.filter(m => m.source.kind === 'raw-mode-archive')),
     [`[Earlier tool calls and outputs archived to: ${path}]`])
 })
@@ -514,7 +529,7 @@ test('the real OpenAI-compatible adapter sends native startup context and stable
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
   assert.equal(wire.length, 3)
-  assert.deepEqual(wire[0].tools.map(tool => tool.function.name).sort(), [shellName, 'read_image'])
+  assert.deepEqual(wire[0].tools.map(tool => tool.function.name).sort(), ['ask_user_question', shellName, 'read_image'])
   const initial = JSON.stringify(wire[0].messages)
   const afterFold = JSON.stringify(wire[2].messages)
   for (const payload of [initial, afterFold]) {

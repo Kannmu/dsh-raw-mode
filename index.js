@@ -1,19 +1,24 @@
 import { open } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { StringDecoder } from 'node:string_decoder'
 import { stripVTControlCharacters } from 'node:util'
 import SandboxBashExecutor from '@deepseek-ai/dsh-bash-sandbox'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import SandboxPwshExecutor from '@deepseek-ai/dsh-pwsh-sandbox'
-import { appendPluginRecord } from '@deepseek-ai/dsh-session'
+import * as sessionApi from '@deepseek-ai/dsh-session'
 import { estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
-import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
+import * as pipeline from '@deepseek-ai/dsh-tools/pipeline'
 import { archive } from './archive.js'
 
+// DSH moved plugin records and native tool dispatch in separate releases.
+const require = createRequire(import.meta.url)
+const appendPluginRecord = sessionApi.appendPluginRecord ?? require('@deepseek-ai/dsh-session-store').appendPluginRecord
 const RECORD = 'plugin:raw-mode/archive'
 const MARKER = 'raw-mode-archive'
 const windows = process.platform === 'win32'
 const shellName = windows ? 'pwsh' : 'bash'
-const TOOLS = new Set([shellName, 'read_image'])
+const ASK = 'ask_user_question'
+const TOOLS = new Set([shellName, 'read_image', ASK])
 const PREVIEW = 12 * 1024
 const SHELL_FIELDS = new Set(['description', 'command', 'timeoutMs', 'workdir'])
 const escalationHint = /\n\[sandbox: escalation available — retry this exact command once with sandbox_permissions \(the narrowest wider mode that suffices\) \+ justification; the approval prompt asks the user\](?=(?:\n\[(?:timed out after|stopped:|killed by signal:|exit code:) [^\n]*\])*$)/
@@ -38,6 +43,62 @@ function describeShell(schema, config) {
   const required = parameters.required?.filter(name => SHELL_FIELDS.has(name))
   return { ...schema, description: shellDescription, parameters: { ...parameters, properties, ...(required && { required }) } }
 }
+
+function describeTool(tool, config) {
+  if (tool.name === shellName) return describeShell(tool, config)
+  if (tool.name !== ASK) return tool
+  return {
+    ...tool,
+    description: 'Ask for input or a decision. A skip is not consent; do not ask again.',
+    parameters: {
+      type: 'object', required: ['questions'], additionalProperties: false,
+      properties: { questions: {
+        type: 'array', items: {
+          type: 'object', required: ['id', 'question'], additionalProperties: false,
+          properties: {
+            id: { type: 'string', description: 'Unique within this call.' },
+            question: { type: 'string' },
+            options: { type: 'array', items: {
+              type: 'object', required: ['label'], additionalProperties: false,
+              properties: { label: { type: 'string' } },
+            } },
+            multi_select: { type: 'boolean' },
+          },
+        },
+      } },
+    },
+  }
+}
+
+function installTools(ctx, config) {
+  if (ctx.tools.setRoot) {
+    // Newer DSH checks definition identity between declaration and dispatch.
+    const definitions = new WeakMap()
+    const project = tool => {
+      if (!tool || !TOOLS.has(tool.name)) return undefined
+      if (!definitions.has(tool)) definitions.set(tool, describeTool(tool, config))
+      return definitions.get(tool)
+    }
+    ctx.tools.setRoot(new class extends pipeline.NativeToolRegistry {
+      get(name, scope) { return project(super.get(name, scope)) }
+      getAll(scope) { return super.getAll(scope).map(project).filter(Boolean) }
+    }())
+  } else {
+    const { NativeToolExecutor } = require('@deepseek-ai/dsh-tool-executor-native')
+    // A preset's own registrations become inherited when viewed by a joined agent.
+    const inherited = ctx.tools.definitions().map(tool => tool.name)
+    ctx.tools.restrict([...TOOLS].every(name => inherited.includes(name))
+      ? { allow: [...TOOLS] } : { deny: inherited.filter(name => !TOOLS.has(name)) })
+    ctx.tools.setExecutor(new class extends NativeToolExecutor {
+      describe(tools) {
+        const input = super.describe(tools.filter(tool => TOOLS.has(tool.name)))
+        return { ...input, schemas: input.schemas.map(schema => describeTool(schema, config)) }
+      }
+    }(ctx))
+  }
+  ctx.tools.guard(exec => TOOLS.has(exec.name) ? undefined : 'Tool unavailable in Raw Mode')
+}
+
 // Also remove escape introducers left behind when a preview cuts through an ANSI sequence.
 const plain = text => stripVTControlCharacters(text).replace(/[\x1b\x90\x98\x9b-\x9f]/g, '')
 
@@ -82,21 +143,14 @@ const original = event => event.data.message ?? event.data
 export const projection = {
   type: RECORD,
   project(event, { nodes, events, baseSeq, messages }) {
-    const { through, noticeSeq } = event.data
+    const { through } = event.data
     if (!Number.isSafeInteger(through) || through < 0 || through >= event.seq) throw new Error('Invalid raw-mode archive boundary')
-    if (noticeSeq !== undefined && (!Number.isSafeInteger(noticeSeq) || noticeSeq < 0 || noticeSeq >= event.seq)) {
-      throw new Error('Invalid raw-mode archive notice sequence')
-    }
     const edits = new Map()
     for (const seq of nodes) {
-      if (seq > through && (noticeSeq === undefined || seq >= noticeSeq)) continue
+      if (seq > through) continue
       const message = messages.has(seq) ? messages.get(seq) : original(events[seq - baseSeq])
-      if (noticeSeq !== undefined && seq < noticeSeq && message?.source.kind === MARKER) {
-        edits.set(seq, null)
-      } else if (seq <= through) {
-        const text = retained(message)
-        if (text !== message) edits.set(seq, text)
-      }
+      const text = retained(message)
+      if (text !== message) edits.set(seq, text)
     }
     return edits
   },
@@ -158,26 +212,15 @@ export async function fold(ctx, { agent: { session }, signal, modelSelection }, 
   }
   const through = (newInput ? session.seq : keepAfter(session, nodes)) - 1
   const shouldFold = nodes.some(([seq, message]) => seq <= through && retained(message) !== message)
-  // On a new turn, rebuild in the current workspace even if a previous version already folded everything.
-  if (!shouldFold && !newInput) return false
-  const path = await archive(ctx.workingDirectory.get(session), session, through)
+  if (!shouldFold) return false
+  const path = await archive(session, through)
   signal.throwIfAborted()
-  let noticeSeq
-  if (path) {
-    const notice = `[Earlier tool calls and outputs archived to: ${path}]`
-    const notices = nodes.filter(([, message]) => message?.source.kind === MARKER)
-    const current = notices.at(-1)
-    if (current?.[1].content[0]?.text !== notice) {
-      noticeSeq = session.append('user/message', createUserMessage({
-        source: { kind: MARKER }, content: [{ type: 'text', text: notice }],
-      }), { surfaceOp: 'append' }).seq
-    } else if (notices.length > 1) {
-      // Recover if the notice was committed but its projection record was not.
-      noticeSeq = current[0]
-    }
+  if (path && !nodes.some(([, message]) => message?.source.kind === MARKER)) {
+    session.append('user/message', createUserMessage({
+      source: { kind: MARKER }, content: [{ type: 'text', text: `[Earlier tool calls and outputs archived to: ${path}]` }],
+    }), { surfaceOp: 'append' })
   }
-  if (!shouldFold && noticeSeq === undefined) return false
-  appendPluginRecord(session, RECORD, { through, ...(noticeSeq !== undefined && { noticeSeq }) })
+  appendPluginRecord(session, RECORD, { through })
   return true
 }
 
@@ -199,7 +242,7 @@ class WindowsShell extends SandboxPwshExecutor {
 const SandboxExecutor = windows ? WindowsShell : SandboxBashExecutor
 
 export default class RawMode extends SandboxExecutor {
-  static inject = [...SandboxExecutor.inject, 'sessions', 'tools', 'llm', 'tokenMeter', 'workingDirectory']
+  static inject = [...SandboxExecutor.inject, 'sessions', 'tools', 'llm', 'tokenMeter']
   #stop = new AbortController()
   #running = new Set()
 
@@ -209,17 +252,7 @@ export default class RawMode extends SandboxExecutor {
     this.execute = this.execute.bind(this)
     ctx.sessions.registerMessageProjection(projection)
     ctx.effect(() => async () => { this.#stop.abort(); await Promise.allSettled(this.#running) })
-    // A preset's own registrations become inherited when viewed by a joined agent.
-    const inherited = ctx.tools.definitions().map(tool => tool.name)
-    ctx.tools.restrict([...TOOLS].every(name => inherited.includes(name))
-      ? { allow: [...TOOLS] } : { deny: inherited.filter(name => !TOOLS.has(name)) })
-    ctx.tools.setExecutor(new class extends NativeToolExecutor {
-      describe(tools) {
-        const input = super.describe(tools.filter(tool => TOOLS.has(tool.name)))
-        return { ...input, schemas: input.schemas.map(schema => schema.name === shellName ? describeShell(schema, config) : schema) }
-      }
-    }(ctx))
-    ctx.tools.guard(exec => TOOLS.has(exec.name) ? undefined : 'Tool unavailable in Raw Mode')
+    installTools(ctx, config)
     // Let DSH load instructions and project runtime context. Drop unrelated injected messages.
     ctx.on('agent/pre-step', async (payload, next) => {
       const decision = await next()
