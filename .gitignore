@@ -4,4 +4,3 @@ node_modules/
 *.log
 .env*
 *.local.ps1
-/.archived_context/

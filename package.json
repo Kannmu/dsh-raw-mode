@@ -1,25 +1,24 @@
 {
   "name": "dsh-raw-mode",
-  "version": "0.2.0",
-  "description": "Minimal Windows preset for DeepSeek Harness with PowerShell, native media input and local archives",
+  "version": "0.2.1",
+  "description": "A Windows DeepSeek Harness preset with native tools and local history archives",
   "type": "module",
-  "main": "./src/index.js",
+  "main": "./index.js",
   "exports": {
-    ".": "./src/index.js",
-    "./icon": "./assets/icon.svg",
+    ".": "./index.js",
+    "./icon": "./icon.svg",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json"
   },
   "files": [
-    "src/*.js",
-    "config/cordis.patch.yml",
-    "assets/icon.svg",
+    "index.js",
+    "archive.js",
+    "cordis.patch.yml",
+    "icon.svg",
     "locale/*.json"
   ],
   "scripts": {
-    "test": "node --test",
-    "typecheck": "tsc --noEmit",
-    "build": "npm run typecheck && node -e \"require('node:fs').mkdirSync('artifacts', {recursive:true})\" && npm pack --ignore-scripts --pack-destination artifacts"
+    "test": "node --test"
   },
   "publishConfig": {
     "access": "public",
@@ -33,8 +32,7 @@
     "@deepseek-ai/dsh-pwsh-sandbox": "0.2.2-rc.5",
     "@deepseek-ai/dsh-session": "0.2.2-rc.5",
     "@deepseek-ai/dsh-token-meter": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-tool-executor-native": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-tools": "0.2.2-rc.5"
+    "@deepseek-ai/dsh-tool-executor-native": "0.2.2-rc.5"
   },
   "repository": {
     "type": "git",
@@ -48,7 +46,7 @@
   ],
   "dsh": {
     "bundle": {
-      "patch": "./config/cordis.patch.yml",
+      "patch": "./cordis.patch.yml",
       "platforms": [
         "win32"
       ]
@@ -70,13 +68,9 @@
     "@deepseek-ai/dsh-shell-env": "0.2.2-rc.5",
     "@deepseek-ai/dsh-subprocess-local": "0.2.2-rc.5",
     "@deepseek-ai/dsh-token-meter": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-tool-fs": "0.2.2-rc.5",
     "@deepseek-ai/dsh-tool-pwsh": "0.2.2-rc.5",
-    "@types/node": "24.19.5",
-    "typescript": "6.0.3",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
     "yaml": "2.9.0"
-  },
-  "dependencies": {
-    "file-type": "22.3.0",
-    "music-metadata": "13.3.0"
   }
 }
