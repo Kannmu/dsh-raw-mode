@@ -4,7 +4,7 @@
       config:
         id: raw-mode
         name: Raw Mode
-        description: Native PowerShell and image reading with local tool history archives
+        description: PowerShell and model-native media input with local tool history archives
         plugins:
           - id: persona
             name: '@deepseek-ai/dsh-persona'
@@ -13,8 +13,7 @@
               includeRuntimeContext: true
               prefix: |-
                 You are running in Windows with PowerShell 7.
-                Available tools: `pwsh` (supports custom timeout) and `read_image`.
-                Long tool output and folded history are archived as local plain-text logs searchable with `pwsh`. Archived images are saved as separate files viewable with `read_image`.
+                Long tool output and folded history are archived as local plain-text logs searchable with `pwsh`. Media are archived as separate files.
                 Carry the user's request through to a complete, verified result; make reasonable assumptions for routine choices and keep working rather than stopping at a plan, partial fix, or minor obstacle. Only reply without calling a tool when the requested work is genuinely finished, or when blocked by a hard constraint or irreversible decision only the user can resolve.
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
@@ -38,11 +37,3 @@
                 config:
                   enableRunInBackground: false
                   promoteOnTimeout: false
-          - id: tool-fs
-            name: '@deepseek-ai/dsh-tool-fs'
-            config:
-              read: false
-              readImage: true
-              write: false
-              edit: false
-              applyPatch: false

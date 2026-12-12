@@ -4,6 +4,7 @@ import SandboxPwshExecutor from '@deepseek-ai/dsh-pwsh-sandbox'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 import { estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
 import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
+import { registerAttach } from './attach.js'
 import { archive, rememberShell, saveResult } from './archive.js'
 import { fullResultNotice, previewShell, shortenText } from './preview.js'
 
@@ -11,7 +12,7 @@ const RECORD = 'plugin:raw-mode/archive'
 const MARKER = 'raw-mode-archive'
 const MAX_INLINE_IMAGES = 20
 const MAX_INLINE_IMAGE_BYTES = 16 * 1024 * 1024
-const TOOLS = new Set(['pwsh', 'read_image'])
+const TOOLS = new Set(['pwsh', 'attach'])
 const escalationHint = /\n\[sandbox: escalation available — retry this exact command once with sandbox_permissions \(the narrowest wider mode that suffices\) \+ justification; the approval prompt asks the user\](?=(?:\n\[(?:timed out after|stopped:|killed by signal:|exit code:) [^\n]*\])*$)/
 const human = message => message?.source?.kind === 'user'
 const nativeContext = message => message.source.kind === 'agent-instructions' || message.source.kind === 'runtime-context'
@@ -208,7 +209,7 @@ export async function fold(ctx, { agent: { session }, signal, modelSelection }, 
 }
 
 export default class RawMode extends SandboxPwshExecutor {
-  static inject = [...SandboxPwshExecutor.inject, 'sessions', 'tools', 'llm', 'tokenMeter', 'attachments']
+  static inject = [...SandboxPwshExecutor.inject, 'sessions', 'tools', 'llm', 'tokenMeter', 'attachments', 'fs', 'workingDirectory', 'systemPrompt']
   #stop = new AbortController()
   #running = new Set()
   #shellScope = new AsyncLocalStorage()
@@ -223,14 +224,15 @@ export default class RawMode extends SandboxPwshExecutor {
     const inherited = ctx.tools.definitions().map(tool => tool.name)
     ctx.tools.restrict([...TOOLS].every(name => inherited.includes(name))
       ? { allow: [...TOOLS] } : { deny: inherited.filter(name => !TOOLS.has(name)) })
+    registerAttach(ctx)
     ctx.tools.setExecutor(new class extends NativeToolExecutor {
       execute(input) {
         return super.execute({ ...input, maxParallelToolCalls: 1 })
       }
 
       describe(tools) {
-        const input = super.describe(tools.filter(tool => TOOLS.has(tool.name)))
-        return { ...input, schemas: input.schemas.map(schema => schema.name === 'pwsh' ? describePwsh(schema, config) : schema) }
+        const input = super.describe(tools.filter(tool => tool.name === 'pwsh'))
+        return { ...input, schemas: input.schemas.map(schema => describePwsh(schema, config)) }
       }
     }(ctx))
     ctx.tools.guard(exec => TOOLS.has(exec.name) ? undefined : 'Tool unavailable in Raw Mode')
@@ -287,7 +289,7 @@ export default class RawMode extends SandboxPwshExecutor {
 
   argv(spec) {
     const argv = super.argv(spec)
-    const start = argv.at(-1).slice(0, -spec.command.length)
+    const start = argv[argv.length - 1].slice(0, -spec.command.length)
     if (!argv.slice(1, -2).some(arg => arg.toLowerCase() === '-noprofile')) argv.splice(1, 0, '-NoProfile')
     // Start-Process otherwise asks Windows for a fresh console, even from a hidden shell.
     // An explicit WindowStyle takes precedence. PowerShell excludes NoNewWindow from the Verb parameter set.

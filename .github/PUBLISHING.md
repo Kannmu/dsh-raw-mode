@@ -25,8 +25,9 @@ Equivalent commands using GitHub CLI:
 
 ```powershell
 gh workflow run publish.yml --repo Kannmu/dsh-raw-mode --ref main -f version=
-# Only when ready to publish a new version (replace 0.1.8 as needed):
-gh workflow run publish.yml --repo Kannmu/dsh-raw-mode --ref main -f version=0.1.8
+# Only when ready to publish the version committed on main:
+$version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+gh workflow run publish.yml --repo Kannmu/dsh-raw-mode --ref main -f "version=$version"
 ```
 
-A run with no version does not exercise npm authorization. After the first successful OIDC release, consider requiring two-factor authentication and disallowing traditional token publishing in npm's package settings.
+A run with no version does not exercise npm authorization. Verify a release with `npm view dsh-raw-mode@latest version --prefer-online`.

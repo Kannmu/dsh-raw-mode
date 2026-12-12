@@ -9,7 +9,7 @@ const LOG = 'plugin:raw-mode/log'
 const states = new WeakMap()
 const writes = new Map()
 const imageExt = new Map([['image/png', '.png'], ['image/jpeg', '.jpg'], ['image/webp', '.webp'], ['image/gif', '.gif']])
-const binary = block => block.type === 'image' || block.type === 'file'
+const binary = block => ['image', 'file', 'audio', 'video'].includes(block.type)
 const sha256 = value => createHash('sha256').update(value).digest('hex')
 const archiveDir = session => join(tmpdir(), 'dsh-raw-mode', sha256(session.id))
 
@@ -19,8 +19,6 @@ function stateFor(session) {
     state = { logs: new Map(), shells: new Map(), files: new Map(), through: -1, directories: new Set() }
     for (const { type, data } of session.snapshotEvents()) {
       if (type === LOG) state.logs.set(data.seq, data.path)
-      // Preserve references from older journals without copying their full results.
-      if (type === 'plugin:raw-mode/result') state.logs.set(data.callSeq, data.path)
     }
     states.set(session, state)
   }
@@ -31,7 +29,9 @@ async function writeOnce(path, chunks) {
   if (writes.has(path)) return writes.get(path)
   const write = (async () => {
     // A previous process may have renamed the log but not journaled its path yet.
-    try { await stat(path); return } catch (error) { if (error.code !== 'ENOENT') throw error }
+    try { await stat(path); return } catch (error) {
+      if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error
+    }
     await mkdir(dirname(path), { recursive: true, mode: 0o700 })
     const temporary = `${path}.${randomUUID()}.tmp`
     try {

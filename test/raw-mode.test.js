@@ -24,6 +24,8 @@ import Subprocess from '@deepseek-ai/dsh-subprocess-local'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { parse } from 'yaml'
+import { decodedBytes } from '../src/media.js'
+import { TemporaryFiles } from '../src/files.js'
 
 const packageUrl = new URL('../package.json', import.meta.url)
 const baseUrl = packageUrl.href
@@ -39,7 +41,7 @@ const shell = (id, command, args) => call(id, 'pwsh', { command, ...args })
 const consoleProbe = `Add-Type -Name ConsoleProbe -Namespace RawMode -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow();'`
 const encodePwsh = script => Buffer.from(script, 'utf16le').toString('base64')
 
-async function fixture(t, steps, window = 100_000, endpoint, api = 'openai-completions') {
+async function fixture(t, steps, window = 100_000, endpoint, api = 'openai-completions', model = 'fixture') {
   const ctx = new Context({ baseUrl })
   const dir = await mkdtemp(join(tmpdir(), 'dsh-raw-test-'))
   const sessionId = basename(dir)
@@ -90,10 +92,13 @@ async function fixture(t, steps, window = 100_000, endpoint, api = 'openai-compl
   if (endpoint) {
     await ctx.plugin(piAi, { providers: { fixture: {
       api, apiKeyEnv: 'DSH_RAW_TEST_API_KEY', baseURL: endpoint,
-      models: [{ id: 'fixture', name: 'Fixture', maxTokens: 256 }],
+      models: [{ id: model, name: 'Fixture', maxTokens: 256 }, { id: 'vision', name: 'Vision', input: ['text', 'image'] }],
     } } })
   } else ctx.llm.registerAdapter(['fixture'], new class extends LlmAdapter {
-    async resolveModel(provider, id) { return { provider, id, name: id, inputModalities: ['text', 'image'], context: { contextWindow: window }, defaultMaxTokens: 32 } }
+    async resolveModel(provider, id) {
+      const media = { text: [], sound: ['audio'] }[id] ?? ['image']
+      return { provider, id, name: id, inputModalities: ['text', ...media], context: { contextWindow: window }, defaultMaxTokens: 32 }
+    }
     async *stream(request) {
       const n = requests.push(request) - 1
       assert.ok(steps[n], `unexpected request ${n}`)
@@ -102,7 +107,7 @@ async function fixture(t, steps, window = 100_000, endpoint, api = 'openai-compl
   }())
   await mountAgentLoopTestHarness(ctx)
   const start = seed => ctx.agentLoop.createAgent(ctx, {
-    sessionId, seed, meta: { cwd: dir }, agentOptions: { provider: 'fixture', model: 'fixture' },
+    sessionId, seed, meta: { cwd: dir }, agentOptions: { provider: 'fixture', model },
     async setup(agentCtx) {
       await ctx.agentPresets.mount(agentCtx, 'raw-mode')
       agentCtx.tools.register(defineTool({ name: 'unrelated_scoped', description: 'Must not be used', parameters: {}, output: { schema: { type: 'string' }, render: (_args, value) => [text(value)] }, execute() { unrelated++; return 'unreachable' } }))
@@ -170,7 +175,7 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
       await assert.rejects(readdir(f.archive), { code: 'ENOENT' })
       return [delta('中间'), shell('two', "[Console]::Write('HEAD' + ('界' * 25000) + 'TAIL')")]
     },
-    () => [delta('看图'), call('image', 'read_image', { file_path: 'pixel.png' })],
+    () => [delta('看图'), call('image', 'attach', { path: 'pixel.png' })],
     () => [delta('完成'), call('blocked', 'unrelated_scoped', {})],
     () => [delta('最终回复')],
     async () => {
@@ -179,7 +184,7 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
       assert.ok(history.find(e => e.callId === 'one').body.includes('require_escalated'))
       assert.ok(history.some(e => e.body.includes('keep stderr') && e.body.includes('\x1b[31mANSI')))
       archivedImage = imagePath(history.find(e => e.callId === 'image').body)
-      return [delta('第二轮'), call('archived-image', 'read_image', { file_path: archivedImage })]
+      return [delta('第二轮'), call('archived-image', 'attach', { path: archivedImage })]
     },
     () => [delta('重新查看')],
     () => [delta('第三轮')],
@@ -200,7 +205,7 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   const sys = row.config.plugins[0].config.prefix
   for (let i = 0; i < 5; i++) {
     const { messages, tools } = requests[i]
-    assert.deepEqual(tools.map(tool => tool.name).sort(), ['pwsh', 'read_image'])
+    assert.deepEqual(tools.map(tool => tool.name).sort(), ['attach', 'pwsh'])
     const pwsh = tools.find(tool => tool.name === 'pwsh')
     const native = ctx.tools.get('pwsh', agent)
     assert.deepEqual(Object.keys(pwsh.parameters.properties).sort(), ['command', 'timeout_s'])
@@ -238,7 +243,7 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   assert.equal(dirname(archivedImage), join(archive, 'files'))
   assert.match(basename(archivedImage), /^[a-f0-9]{64}\.png$/)
   assert.deepEqual(await readFile(archivedImage), stored)
-  assert.ok(reread, 'native read_image must accept the archived binary after the original is removed')
+  assert.ok(reread, 'native attach must accept the archived binary after the original is removed')
   assert.deepEqual(Buffer.from((await ctx.attachments.readImage(reread.attachment)).data), stored)
   const history = await logged(archive)
   assert.deepEqual(history.filter(e => before.some(b => b.seq === e.seq)), before)
@@ -275,7 +280,7 @@ test('32 KiB stays inline; both preview paths archive only on truncation', { tim
       await assert.rejects(readdir(f.archive), { code: 'ENOENT' })
       return [shell('plus-one', `[Console]::Write('y' * ${budget + 1})`)]
     },
-    () => [call('long-error', 'read_image', { file_path: 'unused.png' })],
+    () => [call('long-error', 'attach', { path: 'unused.png' })],
     () => [delta('done')],
   ])
   f.ctx.on('tools/execute', async (exec, next) => exec.callId === 'long-error'
@@ -358,7 +363,7 @@ function largePng() {
 for (const [limit, picture, firstFold] of [['image count', () => pixel, 21], ['image bytes', largePng, 5]]) {
   test(`${limit} safety valve folds only above the threshold and keeps the last two image steps`, { timeout: 25_000 }, async t => {
     const f = await fixture(t, [
-      ...Array.from({ length: firstFold + 1 }, (_, i) => () => [delta(`image step ${i}`), call(`picture-${i}`, 'read_image', { file_path: 'image.png' })]),
+      ...Array.from({ length: firstFold + 1 }, (_, i) => () => [delta(`image step ${i}`), call(`picture-${i}`, 'attach', { path: 'image.png' })]),
       () => [delta('finish')],
     ], 1_000_000)
     await writeFile(join(f.dir, 'image.png'), picture())
@@ -627,7 +632,7 @@ test('the real OpenAI-compatible adapter sends native startup context and stable
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
   assert.equal(wire.length, 3)
-  assert.deepEqual(wire[0].tools.map(tool => tool.function.name).sort(), ['pwsh', 'read_image'])
+  assert.deepEqual(wire[0].tools.map(tool => tool.function.name), ['pwsh'])
   const initial = JSON.stringify(wire[0].messages)
   const afterFold = JSON.stringify(wire[2].messages)
   for (const payload of [initial, afterFold]) {
@@ -644,27 +649,20 @@ test('the real OpenAI-compatible adapter sends native startup context and stable
   assert.match(JSON.stringify(wire[2].messages), /calling.*reply.*continue/)
 })
 
-test('Responses replays signed whitespace, reasoning and paired tool results until the next turn', { timeout: 15_000 }, async t => {
-  const wire = []
-  const message = (id, value, phase = 'commentary') => ({
-    id, type: 'message', role: 'assistant', status: 'completed', phase,
-    content: [{ type: 'output_text', text: value, annotations: [] }],
-  })
-  const space = message('msg_space', ' ')
-  const zeroWidth = message('msg_zero_width', '\u200b')
-  const reasoning = {
-    id: 'rs_fixture', type: 'reasoning', encrypted_content: 'fixture-encrypted-content',
-    summary: [{ type: 'summary_text', text: 'Use PowerShell for the fixture.' }],
-  }
-  const tool = {
-    id: 'fc_fixture', type: 'function_call', call_id: 'call_fixture', name: 'pwsh', status: 'completed',
-    arguments: JSON.stringify({ command: "'responses fixture'" }),
-  }
+async function responsesFixture(t, outputFor, model = 'fixture') {
+  const wire = [], files = []
   const server = createServer(async (req, res) => {
-    let raw = ''
-    for await (const chunk of req) raw += chunk
-    const n = wire.push(JSON.parse(raw))
-    const output = n === 1 ? [space, zeroWidth, reasoning, tool] : [message(`msg_done_${n}`, `reply ${n}`, 'final_answer')]
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    const body = Buffer.concat(chunks)
+    if (req.url !== '/v1/responses') {
+      files.push({ url: req.url, method: req.method, headers: req.headers, body })
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ id: 'file-example', deleted: req.method === 'DELETE' }))
+      return
+    }
+    const n = wire.push(JSON.parse(body.toString()))
+    const output = outputFor(n)
     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
     const send = (type, props) => res.write(`data: ${JSON.stringify({ type, ...props })}\n\n`)
     send('response.created', { response: { id: `resp_${n}` } })
@@ -683,13 +681,34 @@ test('Responses replays signed whitespace, reasoning and paired tool results unt
   const key = process.env.DSH_RAW_TEST_API_KEY
   process.env.DSH_RAW_TEST_API_KEY = 'test-only-local-key'
   t.after(() => { if (key === undefined) delete process.env.DSH_RAW_TEST_API_KEY; else process.env.DSH_RAW_TEST_API_KEY = key })
-  const f = await fixture(t, [], 100_000, `http://127.0.0.1:${server.address().port}/v1`, 'openai-responses')
+  const f = await fixture(t, [], 100_000, `http://127.0.0.1:${server.address().port}/v1`, 'openai-responses', model)
+  return { ...f, wire, files }
+}
+
+test('Responses replays signed whitespace, reasoning and paired tool results until the next turn', { timeout: 15_000 }, async t => {
+  const message = (id, value, phase = 'commentary') => ({
+    id, type: 'message', role: 'assistant', status: 'completed', phase,
+    content: [{ type: 'output_text', text: value, annotations: [] }],
+  })
+  const space = message('msg_space', ' ')
+  const zeroWidth = message('msg_zero_width', '\u200b')
+  const reasoning = {
+    id: 'rs_fixture', type: 'reasoning', encrypted_content: 'fixture-encrypted-content',
+    summary: [{ type: 'summary_text', text: 'Use PowerShell for the fixture.' }],
+  }
+  const tool = {
+    id: 'fc_fixture', type: 'function_call', call_id: 'call_fixture', name: 'pwsh', status: 'completed',
+    arguments: JSON.stringify({ command: "'responses fixture'" }),
+  }
+  const { wire, ...f } = await responsesFixture(t, n => n === 1
+    ? [space, zeroWidth, reasoning, tool] : [message(`msg_done_${n}`, `reply ${n}`, 'final_answer')])
   f.agent.followup(user('start'))
   await f.agent.whenIdle()
   f.agent.followup(user('continue'))
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
   assert.equal(wire.length, 3)
+  assert.deepEqual(wire[0].tools.map(tool => tool.name), ['pwsh'])
   const pwsh = wire[0].tools.find(tool => tool.name === 'pwsh')
   assert.deepEqual(Object.keys(pwsh.parameters.properties).sort(), ['command', 'timeout_s'])
   assert.deepEqual(pwsh.parameters.required, ['command'])
@@ -713,4 +732,193 @@ test('Responses replays signed whitespace, reasoning and paired tool results unt
   assert.ok(!wire[2].input.some(item => ['reasoning', 'function_call', 'function_call_output'].includes(item.type)))
   const restoredText = wire[2].input.filter(item => item.role === 'assistant').flatMap(item => item.content.map(block => block.text))
   assert.deepEqual(restoredText, [' ', '\u200b', 'reply 2'])
+})
+
+function wav(seconds = 1, channels = 1, bits = 8) {
+  const frame = channels * bits / 8
+  const size = seconds * 8000 * frame
+  const data = Buffer.alloc(44 + size)
+  data.write('RIFF')
+  data.writeUInt32LE(36 + size, 4)
+  data.write('WAVEfmt ', 8)
+  data.writeUInt32LE(16, 16)
+  data.writeUInt16LE(1, 20)
+  data.writeUInt16LE(channels, 22)
+  data.writeUInt32LE(8000, 24)
+  data.writeUInt32LE(8000 * frame, 28)
+  data.writeUInt16LE(frame, 32)
+  data.writeUInt16LE(bits, 34)
+  data.write('data', 36)
+  data.writeUInt32LE(size, 40)
+  return data
+}
+
+const mp4 = Buffer.from('000000186674797069736f6d0000020069736f6d69736f32', 'hex')
+const mediaCall = (n, path) => ({
+  id: `fc_${n}`, type: 'function_call', call_id: `call_${n}`, name: 'attach', status: 'completed',
+  arguments: JSON.stringify({ path }),
+})
+const done = { id: 'msg_done', type: 'message', role: 'assistant', status: 'completed',
+  content: [{ type: 'output_text', text: 'done', annotations: [] }] }
+
+test('Responses: signature detection, native media, stable replay and per-session Files cleanup', async t => {
+  const names = ['picture.wav', 'sound.mp4', 'movie', 'movie']
+  const f = await responsesFixture(t, n => n <= names.length ? [mediaCall(n, names[n - 1])] : [done], 'gpt-6.3-astra')
+  for (const [i, bytes] of [pixel, wav(), mp4].entries()) await writeFile(join(f.dir, names[i]), bytes)
+  f.agent.followup(user('inspect'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  assert.equal(f.wire.length, 5, JSON.stringify(f.agent.session.snapshotEvents().slice(-3)))
+  for (const { tools } of f.wire) {
+    assert.deepEqual(tools.filter(t => t.type !== 'function'), [{ type: 'video_read', execution: 'server' }])
+    const tool = tools.find(t => t.name === 'attach')
+    assert.match(tool.description, /image.*audio.*video/)
+    assert.deepEqual(tool.parameters.required, ['path'])
+    assert.deepEqual(Object.keys(tool.parameters.properties), ['path'])
+    assert.equal(tool.parameters.additionalProperties, false)
+  }
+  const input = f.wire.at(-1).input
+  const image = input.find(i => i.type === 'function_call_output' && i.call_id === 'call_1')
+  assert.match(image.output.find(p => p.type === 'input_image').image_url, /^data:image\/png;base64,/)
+  const parts = input.filter(i => i.role === 'user').flatMap(i => i.content).filter(p => p.type !== 'input_text')
+  const video = { type: 'input_video_reference', execution: 'server', file_id: 'file-example' }
+  assert.deepEqual(parts, [{ type: 'input_audio', audio_url: `data:audio/wav;base64,${wav().toString('base64')}` }, video, video])
+  for (const request of f.wire) assert.deepEqual(request.input, input.slice(0, request.input.length))
+  assert.equal(f.files.length, 1)
+  const [upload] = f.files
+  assert.equal(upload.url, '/v1/files')
+  assert.equal(upload.method, 'POST')
+  assert.equal(upload.headers.authorization, 'Bearer test-only-local-key')
+  assert.match(upload.headers['content-type'], /^multipart\/form-data;/)
+  assert.match(upload.body.toString(), /name="purpose"\r\n\r\nuser_data/)
+  assert.ok(upload.body.includes(mp4))
+  const journal = JSON.stringify(f.agent.session.snapshotEvents())
+  assert.doesNotMatch(journal, /file-example|test-only-local-key|data:audio/)
+  assert.deepEqual((await f.ctx.llm.resolveModelInfo('fixture', 'gpt-6.3-astra')).inputModalities, ['text'])
+  f.agent.model.select({ provider: 'fixture', model: 'vision' })
+  f.agent.followup(user('fold'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  const last = f.wire.at(-1)
+  assert.equal(last.model, 'vision')
+  assert.ok(last.tools.every(tool => tool.type === 'function'))
+  assert.match(last.tools.find(tool => tool.name === 'attach').description, /image/)
+  assert.doesNotMatch(JSON.stringify(last), /file-example|input_audio|video_read|audio \/ video/)
+  assert.ok((await readdir(join(f.archive, 'files'))).some(name => name.endsWith('.mp4')))
+  await f.handle.dispose()
+  for (let i = 0; f.files.length < 2 && i < 100; i++) await delay(10)
+  assert.deepEqual(f.files.map(r => [r.method, r.url]), [['POST', '/v1/files'], ['DELETE', '/v1/files/file-example']])
+  assert.equal(f.files[1].headers.authorization, upload.headers.authorization)
+})
+
+test('attach follows model changes, excludes unsupported input locally and rejects extra arguments', async t => {
+  const f = await fixture(t, [
+    () => [call('bad', 'attach', { path: 'pixel.png' })],
+    () => [call('extra', 'attach', { path: 'pixel.png', fps: 1 })],
+    () => [call('unknown', 'attach', { path: 'invalid.png' })],
+    () => [delta('stop')], () => [delta('text')], () => [delta('audio')],
+  ])
+  await writeFile(join(f.dir, 'pixel.png'), wav())
+  await writeFile(join(f.dir, 'invalid.png'), 'text')
+  for (const model of ['fixture', 'text', 'sound']) {
+    f.agent.model.select({ provider: 'fixture', model })
+    f.agent.followup(user('test'))
+    await f.agent.whenIdle()
+  }
+  assert.deepEqual(f.errors, [])
+  const attach = n => f.requests[n].tools.find(t => t.name === 'attach')
+  assert.match(attach(0).description, /image/)
+  assert.doesNotMatch(attach(0).description, /audio|video/)
+  assert.equal(attach(4), undefined)
+  assert.match(attach(5).description, /audio/)
+  assert.doesNotMatch(attach(5).description, /image|video/)
+  const results = f.requests[3].messages.filter(m => m.role === 'tool')
+  assert.ok(results.every(m => m.isError))
+  const errors = allText(results)
+  assert.match(errors[0], /does not support audio.*pwsh/)
+  assert.match(errors[1], /only a non-empty path/)
+  assert.match(errors[2], /Unsupported file format/)
+})
+
+test('audio allows the exact duration and cumulative decoded byte bounds', () => {
+  const limit = 64 * 1024 * 1024
+  const format = { duration: 1200, sampleRate: 8000, numberOfChannels: 1, bitsPerSample: 16 }
+  assert.equal(decodedBytes(format), 19200000)
+  assert.throws(() => decodedBytes({ ...format, duration: 1200.001 }), /20 minutes/)
+  const exact = { ...format, sampleRate: 32768, duration: 1024 }
+  assert.equal(decodedBytes(exact), limit)
+  assert.throws(() => decodedBytes(exact, 1), /64 MiB/)
+  assert.throws(() => decodedBytes({ ...exact, numberOfChannels: 2 }), /64 MiB/)
+})
+
+test('audio budget includes retained calls from the same batch, resets after fold and fails before dispatch', async t => {
+  const f = await fixture(t, [
+    () => [call('first', 'attach', { path: 'sound' }, 0), call('second', 'attach', { path: 'sound' }, 1)],
+    () => [call('over', 'attach', { path: 'long' })],
+    () => [delta('stop')],
+    () => [call('again', 'attach', { path: 'sound' })],
+    () => [delta('done')],
+  ], 100_000, undefined, undefined, 'sound')
+  await writeFile(join(f.dir, 'sound'), wav(600, 2, 32))
+  await writeFile(join(f.dir, 'long'), wav(1201))
+  f.agent.followup(user('compare'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  const results = f.requests[2].messages.filter(m => m.role === 'tool')
+  assert.equal(results[0].content[0].type, 'audio')
+  assert.equal(results[0].content[0].decodedBytes, 38400000)
+  assert.match(results[1].content[0].text, /64 MiB/)
+  assert.match(results[2].content[0].text, /20 minutes/)
+  f.agent.followup(user('retry'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  assert.equal(blocks(f.requests.at(-1).messages).filter(b => b.type === 'audio').length, 1)
+})
+
+test('plugin teardown waits for an in-flight upload, retries failed uploads and deletes once', async t => {
+  const calls = []
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const server = createServer(async (req, res) => {
+    req.resume()
+    calls.push([req.method, req.url])
+    if (calls.length === 1) { res.writeHead(503); res.end(); return }
+    started.resolve()
+    await release.promise
+    res.end(JSON.stringify({ id: 'file-unload' }))
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => { server.closeAllConnections(); server.close() })
+  const session = { id: 'live' }
+  const files = new TemporaryFiles({
+    sessions: { get: () => session },
+    attachments: { fileHostPath() {}, async *readFileStream() { yield mp4 } },
+  })
+  const model = { provider: 'fixture', baseUrl: `http://127.0.0.1:${server.address().port}/v1/` }
+  const ref = { name: 'video.mp4', attachmentId: 'fixture' }
+  const upload = () => files.get(session, ref, 'video/mp4', model, new Headers())
+  await assert.rejects(upload(), /503/)
+  const pending = upload()
+  await started.promise
+  const unloading = files.dispose()
+  release.resolve()
+  assert.equal(await pending, 'file-unload')
+  await unloading
+  await files.close(session)
+  await assert.rejects(upload(), /closed/)
+  assert.deepEqual(calls, [['POST', '/v1/files'], ['POST', '/v1/files'], ['DELETE', '/v1/files/file-unload']])
+})
+
+test('Responses uses an input_audio file ID when base64 would exceed the data URL limit', async t => {
+  const f = await responsesFixture(t, n => n === 1 ? [mediaCall(n, 'recording')] : [done], 'gpt-6.3-astra')
+  await writeFile(join(f.dir, 'recording'), wav(640, 2, 32))
+  f.agent.followup(user('listen'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  assert.equal(f.files.length, 1)
+  assert.ok(f.files[0].body.includes('Content-Type: audio/wav'))
+  assert.deepEqual(f.wire[1].input.at(-1), { role: 'user', content: [{ type: 'input_audio', file_id: 'file-example' }] })
+  await f.handle.dispose()
+  for (let i = 0; f.files.length < 2 && i < 100; i++) await delay(10)
+  assert.equal(f.files[1]?.method, 'DELETE')
 })
