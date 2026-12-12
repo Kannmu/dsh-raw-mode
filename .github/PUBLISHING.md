@@ -19,7 +19,7 @@ Select **Set up connection**. The GitHub environment allows deployments only fro
 
 ## Verify or publish
 
-In GitHub **Actions → Publish to npm → Run workflow**, select `main`. Leave the version blank to run the Windows tests and produce the `npm-package` artifact without publishing. To publish, commit the intended new stable version in both `package.json` and `package-lock.json` to `main`, then enter that exact version. The version must be newer than npm's `latest` and not already published. The publish job uses OIDC and publishes the tarball from the successful test and pack job of the same run.
+In GitHub **Actions → Publish to npm → Run workflow**, select `main`. Leave the version blank to run the Windows, macOS and Linux tests and produce the `npm-package` artifact without publishing. To publish, commit the intended new stable version in both `package.json` and `package-lock.json` to `main`, then enter that exact version. The version must be newer than npm's `latest` and not already published. The publish job uses OIDC and publishes the tarball packed on Windows in the same run, only after all three platforms pass.
 
 Equivalent commands using GitHub CLI:
 

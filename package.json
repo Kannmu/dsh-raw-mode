@@ -1,7 +1,7 @@
 {
   "name": "dsh-raw-mode",
-  "version": "0.2.1",
-  "description": "A Windows DeepSeek Harness preset with native tools and local history archives",
+  "version": "0.3.0",
+  "description": "A DeepSeek Harness preset with native shell and image tools and local history archives",
   "type": "module",
   "main": "./index.js",
   "exports": {
@@ -28,6 +28,7 @@
     "dsh": "0.2.2-rc.5"
   },
   "peerDependencies": {
+    "@deepseek-ai/dsh-bash-sandbox": "0.2.2-rc.5",
     "@deepseek-ai/dsh-llm": "0.2.2-rc.5",
     "@deepseek-ai/dsh-pwsh-sandbox": "0.2.2-rc.5",
     "@deepseek-ai/dsh-session": "0.2.2-rc.5",
@@ -42,13 +43,16 @@
     "deepseek-harness",
     "dsh-bundle",
     "dsh-agent-preset",
-    "powershell"
+    "powershell",
+    "bash"
   ],
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml",
       "platforms": [
-        "win32"
+        "win32",
+        "darwin",
+        "linux"
       ]
     }
   },
@@ -60,6 +64,7 @@
     "@deepseek-ai/dsh-agent-loop-testkit": "0.2.2-rc.5",
     "@deepseek-ai/dsh-agent-preset": "0.2.2-rc.5",
     "@deepseek-ai/dsh-agent-preset-registry": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-app-boot": "0.2.2-rc.5",
     "@deepseek-ai/dsh-attachment-local": "0.2.2-rc.5",
     "@deepseek-ai/dsh-llm-pi-ai": "0.2.2-rc.5",
     "@deepseek-ai/dsh-persona": "0.2.2-rc.5",
@@ -68,9 +73,9 @@
     "@deepseek-ai/dsh-shell-env": "0.2.2-rc.5",
     "@deepseek-ai/dsh-subprocess-local": "0.2.2-rc.5",
     "@deepseek-ai/dsh-token-meter": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-tool-bash": "0.2.2-rc.5",
     "@deepseek-ai/dsh-tool-fs": "0.2.2-rc.5",
     "@deepseek-ai/dsh-tool-pwsh": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
-    "yaml": "2.9.0"
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5"
   }
 }

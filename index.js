@@ -1,6 +1,7 @@
 import { open } from 'node:fs/promises'
 import { StringDecoder } from 'node:string_decoder'
 import { stripVTControlCharacters } from 'node:util'
+import SandboxBashExecutor from '@deepseek-ai/dsh-bash-sandbox'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import SandboxPwshExecutor from '@deepseek-ai/dsh-pwsh-sandbox'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session'
@@ -10,36 +11,38 @@ import { archive } from './archive.js'
 
 const RECORD = 'plugin:raw-mode/archive'
 const MARKER = 'raw-mode-archive'
-const TOOLS = new Set(['pwsh', 'read_image'])
+const windows = process.platform === 'win32'
+const shellName = windows ? 'pwsh' : 'bash'
+const TOOLS = new Set([shellName, 'read_image'])
 const PREVIEW = 12 * 1024
-const PWSH_FIELDS = new Set(['description', 'command', 'timeoutMs', 'workdir'])
+const SHELL_FIELDS = new Set(['description', 'command', 'timeoutMs', 'workdir'])
 const escalationHint = /\n\[sandbox: escalation available — retry this exact command once with sandbox_permissions \(the narrowest wider mode that suffices\) \+ justification; the approval prompt asks the user\](?=(?:\n\[(?:timed out after|stopped:|killed by signal:|exit code:) [^\n]*\])*$)/
 const human = message => message?.source?.kind === 'user'
 const nativeContext = message => message.source.kind === 'agent-instructions' || message.source.kind === 'runtime-context'
 const admitted = message => human(message) || nativeContext(message)
 
-const pwshDescription = 'Run PowerShell 7 in a fresh foreground process with closed stdin. Returns stdout/stderr and a file path for spilled output. Verify absolute targets before moving or deleting. Do not bypass sandbox denials.'
+const shellDescription = `Run ${windows ? 'PowerShell 7' : 'Bash'} in a fresh foreground process with closed stdin. Returns stdout/stderr and a file path for spilled output. Verify absolute targets before moving or deleting. Do not bypass sandbox denials.`
 
-function describePwsh(schema, config) {
+function describeShell(schema, config) {
   const max = config.maxTimeoutMs.get()
   const descriptions = {
     description: 'Brief action for the UI (5–10 words).',
-    command: 'PowerShell code to execute.',
+    command: windows ? 'PowerShell code to execute.' : 'Bash code to execute.',
     timeoutMs: `Deadline in milliseconds. Defaults to ${Math.min(config.timeoutMs.get(), max)}; capped at ${max}. Kills the command on expiry.`,
     workdir: 'Use instead of cd. Defaults to the session directory; relative paths resolve there.',
   }
   const { parameters } = schema
   const properties = Object.fromEntries(Object.entries(parameters.properties)
-    .filter(([name]) => PWSH_FIELDS.has(name))
+    .filter(([name]) => SHELL_FIELDS.has(name))
     .map(([name, parameter]) => [name, { ...parameter, description: descriptions[name] }]))
-  const required = parameters.required?.filter(name => PWSH_FIELDS.has(name))
-  return { ...schema, description: pwshDescription, parameters: { ...parameters, properties, ...(required && { required }) } }
+  const required = parameters.required?.filter(name => SHELL_FIELDS.has(name))
+  return { ...schema, description: shellDescription, parameters: { ...parameters, properties, ...(required && { required }) } }
 }
 // Also remove escape introducers left behind when a preview cuts through an ANSI sequence.
 const plain = text => stripVTControlCharacters(text).replace(/[\x1b\x90\x98\x9b-\x9f]/g, '')
 
 function hasEscalationArgs(exec) {
-  return exec.name === 'pwsh' && exec.arguments !== null && typeof exec.arguments === 'object'
+  return exec.name === shellName && exec.arguments !== null && typeof exec.arguments === 'object'
     && (Object.hasOwn(exec.arguments, 'sandbox_permissions') || Object.hasOwn(exec.arguments, 'justification'))
 }
 
@@ -178,8 +181,25 @@ export async function fold(ctx, { agent: { session }, signal, modelSelection }, 
   return true
 }
 
-export default class RawMode extends SandboxPwshExecutor {
-  static inject = [...SandboxPwshExecutor.inject, 'sessions', 'tools', 'llm', 'tokenMeter', 'workingDirectory']
+class WindowsShell extends SandboxPwshExecutor {
+  argv(spec) {
+    const argv = super.argv(spec)
+    const start = argv.at(-1).slice(0, -spec.command.length)
+    // Start-Process otherwise asks Windows for a fresh console, even from a hidden shell.
+    // An explicit WindowStyle takes precedence. PowerShell excludes NoNewWindow from the Verb parameter set.
+    const quietChildren = `$PSDefaultParameterValues['Start-Process:NoNewWindow'] = {
+      param($binding)
+      if ('WindowStyle' -notin $binding.BoundParameters) { $true }
+    }`
+    argv[argv.length - 1] = `if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') { ${start}$PSStyle.OutputRendering = 'PlainText' }; ${quietChildren}; ${spec.command}`
+    return argv
+  }
+}
+
+const SandboxExecutor = windows ? WindowsShell : SandboxBashExecutor
+
+export default class RawMode extends SandboxExecutor {
+  static inject = [...SandboxExecutor.inject, 'sessions', 'tools', 'llm', 'tokenMeter', 'workingDirectory']
   #stop = new AbortController()
   #running = new Set()
 
@@ -196,7 +216,7 @@ export default class RawMode extends SandboxPwshExecutor {
     ctx.tools.setExecutor(new class extends NativeToolExecutor {
       describe(tools) {
         const input = super.describe(tools.filter(tool => TOOLS.has(tool.name)))
-        return { ...input, schemas: input.schemas.map(schema => schema.name === 'pwsh' ? describePwsh(schema, config) : schema) }
+        return { ...input, schemas: input.schemas.map(schema => schema.name === shellName ? describeShell(schema, config) : schema) }
       }
     }(ctx))
     ctx.tools.guard(exec => TOOLS.has(exec.name) ? undefined : 'Tool unavailable in Raw Mode')
@@ -214,7 +234,7 @@ export default class RawMode extends SandboxPwshExecutor {
     // Returning the native value explicitly also makes outer save-token middleware skip rewriting it.
     ctx.on('tools/post-execute', async (exec, result) => {
       if (result.isError) return { kind: 'block', feedback: result.content, info: result.error?.info, additionalContexts: result.additionalContexts }
-      if (exec.name === 'pwsh' && result.value.sandbox?.denied) {
+      if (exec.name === shellName && result.value.sandbox?.denied) {
         const content = result.content.map(block => block.type === 'text'
           ? { ...block, text: block.text.replace(escalationHint, '') } : block)
         return { kind: 'accept', content }
@@ -222,19 +242,6 @@ export default class RawMode extends SandboxPwshExecutor {
       return { kind: 'accept', value: result.value }
     }, { prepend: true })
     ctx.on('agent/request-error', ({ failure }, next) => failure.code === 'IMAGE_OFFLOAD_REQUIRED' ? Promise.resolve(undefined) : next(), { prepend: true })
-  }
-
-  argv(spec) {
-    const argv = super.argv(spec)
-    const start = argv.at(-1).slice(0, -spec.command.length)
-    // Start-Process otherwise asks Windows for a fresh console, even from a hidden shell.
-    // An explicit WindowStyle takes precedence. PowerShell excludes NoNewWindow from the Verb parameter set.
-    const quietChildren = `$PSDefaultParameterValues['Start-Process:NoNewWindow'] = {
-      param($binding)
-      if ('WindowStyle' -notin $binding.BoundParameters) { $true }
-    }`
-    argv[argv.length - 1] = `if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') { ${start}$PSStyle.OutputRendering = 'PlainText' }; ${quietChildren}; ${spec.command}`
-    return argv
   }
 
   async execute(spec) {

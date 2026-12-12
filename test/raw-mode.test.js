@@ -1,17 +1,19 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
-import Loader from '@deepseek-ai/cordis-plugin-loader'
+import Loader, { interpolate } from '@deepseek-ai/cordis-plugin-loader'
 import group from '@deepseek-ai/cordis-plugin-group'
 import AgentPreset from '@deepseek-ai/dsh-agent-preset'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import AgentPresets from '@deepseek-ai/dsh-agent-preset-registry'
+import { assertBundlePlatform, loadOverlayPatches } from '@deepseek-ai/dsh-app-boot'
 import LocalAttachments from '@deepseek-ai/dsh-attachment-local'
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import * as piAi from '@deepseek-ai/dsh-llm-pi-ai'
@@ -22,9 +24,12 @@ import { ShellEnvRegistry } from '@deepseek-ai/dsh-shell-env'
 import Subprocess from '@deepseek-ai/dsh-subprocess-local'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { parse } from 'yaml'
+import manifest from '../package.json' with { type: 'json' }
 
-const [{ insert: [row] }] = parse(await readFile(new URL('../cordis.patch.yml', import.meta.url), 'utf8'))
+const windows = process.platform === 'win32'
+const shellName = windows ? 'pwsh' : 'bash'
+const patch = fileURLToPath(new URL('../' + manifest.dsh.bundle.patch, import.meta.url))
+const [{ insert: [row] }] = loadOverlayPatches(manifest.name, patch)
 const baseUrl = new URL('../package.json', import.meta.url).href
 const text = value => ({ type: 'text', text: value })
 const blocks = messages => messages.flatMap(message => message.content)
@@ -32,13 +37,13 @@ const allText = messages => blocks(messages).filter(block => block.type === 'tex
 const user = (value, extra = []) => createUserMessage({ content: [text(value), ...extra], source: { kind: 'user' } })
 const delta = (value, index = 0) => ({ type: 'text-delta', index, text: value })
 const call = (id, name, args, index = 1) => ({ type: 'block-end', index, block: { type: 'tool-call', id, name, arguments: JSON.stringify(args) } })
-const shell = (id, command, args) => call(id, 'pwsh', { description: 'Run isolated test fixture', command, ...args })
+const shell = (id, command, args) => call(id, shellName, { description: 'Run isolated test fixture', command, ...args })
 const consoleProbe = `Add-Type -Name ConsoleProbe -Namespace RawMode -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow();'`
 const encodePwsh = script => Buffer.from(script, 'utf16le').toString('base64')
 
 async function fixture(t, steps, window = 100_000, endpoint, api = 'openai-completions') {
   const ctx = new Context({ baseUrl })
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-raw-test-'))
+  const dir = await mkdtemp(join(await realpath(tmpdir()), 'dsh-raw-test-'))
   const environment = { DSH_PROFILE_DIR: process.env.DSH_PROFILE_DIR, DSH_HOME: process.env.DSH_HOME, DSH_AGENTS_HOME: process.env.DSH_AGENTS_HOME }
   const profile = join(dir, 'profile')
   Object.assign(process.env, { DSH_PROFILE_DIR: profile, DSH_HOME: join(dir, 'dsh-home'), DSH_AGENTS_HOME: join(dir, 'agents-home') })
@@ -122,11 +127,29 @@ async function logged(dir) {
   return records.map(([, seq, type, body]) => ({ seq: Number(seq), type, body, callId: body.match(/^Call ID: (.*)$/m)?.[1] }))
 }
 
+test('bundle selects exactly one matching shell and prompt per host', () => {
+  for (const [platform, name, system] of [
+    ['win32', 'pwsh', 'Windows with PowerShell 7'], ['darwin', 'bash', 'macOS with Bash'], ['linux', 'bash', 'Linux with Bash'],
+  ]) {
+    assertBundlePlatform(manifest.dsh.bundle.platforms, platform)
+    const plugins = interpolate({ process: { platform } }, row.config.plugins)
+    const { prefix } = plugins.find(p => p.id === 'persona').config
+    assert.ok(prefix.startsWith(`You are running in ${system}.\nAvailable tools: \`${name}\` (supports custom timeout) and \`read_image\`.`))
+    assert.ok(prefix.includes(`read or search the archived log file via \`${name}\`.`))
+    assert.doesNotMatch(prefix, platform === 'win32' ? /bash/i : /pwsh|PowerShell|Windows/)
+    const active = plugins.find(p => p.id === 'raw-shell').config.filter(p => !p.disabled)
+    assert.deepEqual(active.map(p => p.name), [manifest.name, `@deepseek-ai/dsh-tool-${name}`])
+    assert.deepEqual(active[1].config, { enableRunInBackground: false, promoteOnTimeout: false })
+  }
+})
+
 test('stale escalation fields cannot override the standing session policy', { timeout: 15_000 }, async t => {
-  const command = "Set-Content -LiteralPath marker.txt -Value 'would write'; if ($?) { 'write succeeded' }"
+  const command = windows
+    ? "Set-Content -LiteralPath marker.txt -Value 'would write'; if ($?) { 'write succeeded' }"
+    : "echo 'would write' > marker.txt && echo 'write succeeded'"
   const f = await fixture(t, [
     () => [shell('denied', command, { sandbox_permissions: 'danger-full-access', justification: 'obsolete request' })],
-    () => [shell('read', "Get-Content -LiteralPath README.txt", { sandbox_permissions: 'bogus', justification: null })],
+    () => [shell('read', windows ? 'Get-Content -LiteralPath README.txt' : 'cat README.txt', { sandbox_permissions: 'bogus', justification: null })],
     () => [delta('done')],
     () => [shell('allowed', command)],
     () => [delta('done again')],
@@ -152,10 +175,13 @@ test('stale escalation fields cannot override the standing session policy', { ti
 })
 
 test('native tools, stable prefixes, long timeout, full spill, images, and replayable folds', { timeout: 25_000 }, async t => {
-  const out = "[Console]::Write(('a' * 9000) + '原文'); [Console]::Write([char]27 + '[31mANSI' + [char]27 + '[0m')"
+  const out = windows
+    ? "[Console]::Write(('a' * 9000) + '原文'); [Console]::Write([char]27 + '[31mANSI' + [char]27 + '[0m')"
+    : "printf 'a%.0s' {1..9000}; printf '原文\\033[31mANSI\\033[0m'"
+  const large = windows ? "[Console]::Write('HEAD' + ('界' * 25000) + 'TAIL')" : "printf HEAD; printf '界%.0s' {1..25000}; printf TAIL"
   const f = await fixture(t, [
     () => [delta('开始'), shell('one', out, { timeoutMs: 600000, sandbox_permissions: 'require_escalated', justification: 'no wider' })],
-    () => [delta('中间'), shell('two', "[Console]::Write('HEAD' + ('界' * 25000) + 'TAIL')")],
+    () => [delta('中间'), shell('two', large)],
     () => [delta('看图'), call('image', 'read_image', { file_path: 'pixel.png' })],
     () => [delta('完成'), call('blocked', 'unrelated_scoped', {})],
     () => [delta('最终回复')],
@@ -173,19 +199,20 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   await agent.whenIdle()
   assert.deepEqual(errors, [])
   assert.equal(requests.length, 5)
-  const sys = row.config.plugins[0].config.prefix
+  const sys = interpolate({ process }, row.config.plugins[0].config).prefix
   for (let i = 0; i < 5; i++) {
     const { messages, tools } = requests[i]
-    assert.deepEqual(tools.map(tool => tool.name).sort(), ['pwsh', 'read_image'])
-    const pwsh = tools.find(tool => tool.name === 'pwsh')
-    const native = ctx.tools.get('pwsh', agent)
-    assert.deepEqual(Object.keys(pwsh.parameters.properties).sort(), ['command', 'description', 'timeoutMs', 'workdir'])
-    assert.ok(pwsh.description.length < native.description.length / 3)
-    assert.match(pwsh.description, /fresh foreground process with closed stdin/)
-    assert.match(pwsh.parameters.properties.timeoutMs.description, /120000.*14400000/)
+    assert.deepEqual(tools.map(tool => tool.name).sort(), [shellName, 'read_image'])
+    const schema = tools.find(tool => tool.name === shellName)
+    const native = ctx.tools.get(shellName, agent)
+    assert.deepEqual(Object.keys(schema.parameters.properties).sort(), ['command', 'description', 'timeoutMs', 'workdir'])
+    assert.equal(schema.parameters.properties.command.description, windows ? 'PowerShell code to execute.' : 'Bash code to execute.')
+    assert.ok(schema.description.length < native.description.length / 3)
+    assert.match(schema.description, /fresh foreground process with closed stdin/)
+    assert.match(schema.parameters.properties.timeoutMs.description, /120000.*14400000/)
     const withoutProse = schema => ({ ...schema, properties: Object.fromEntries(Object.entries(schema.properties).map(([k, { description, ...constraints }]) => [k, constraints])) })
-    const nativeProperties = Object.fromEntries(Object.entries(native.parameters.properties).filter(([key]) => Object.hasOwn(pwsh.parameters.properties, key)))
-    assert.deepEqual(withoutProse(pwsh.parameters), withoutProse({ ...native.parameters, properties: nativeProperties }))
+    const nativeProperties = Object.fromEntries(Object.entries(native.parameters.properties).filter(([key]) => Object.hasOwn(schema.parameters.properties, key)))
+    assert.deepEqual(withoutProse(schema.parameters), withoutProse({ ...native.parameters, properties: nativeProperties }))
     assert.deepEqual(messages[0].content, [text(sys)])
     assert.ok(messages.every(m => ['system-prompt', 'user', 'runtime-context', 'model', 'tool'].includes(m.source.kind)))
     if (i > 0) assert.deepEqual(messages.slice(0, requests[i - 1].messages.length), requests[i - 1].messages)
@@ -217,7 +244,7 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
 
 test('75% pressure uses the projected history through consecutive folds', { timeout: 25_000 }, async t => {
   const f = await fixture(t, [1, 2, 3, 4, 5].map(n => request => [
-    delta(`step ${n}`), shell(`batch-${n}`, `'${n}'.PadRight(8000, 'x')`),
+    delta(`step ${n}`), shell(`batch-${n}`, windows ? `'${n}'.PadRight(8000, 'x')` : `printf '${n}'; printf 'x%.0s' {1..7999}`),
     { type: 'usage', usage: { inputTokens: request.messages.reduce((total, message) => total + f.ctx.tokenMeter.estimateMessage(message), 600), outputTokens: 64 } },
   ]).concat([() => [delta('finish')], () => [delta('next')]]), 8700)
   assert.equal(f.ctx.get('compaction'), undefined)
@@ -250,7 +277,7 @@ ${consoleProbe}
 Start-Sleep -Seconds 30
 `
   const encoded = encodePwsh(childScript)
-  const command = `
+  const command = windows ? `
 $ErrorActionPreference = 'Stop'
 $start = [System.Diagnostics.ProcessStartInfo]::new()
 $start.FileName = (Get-Process -Id $PID).Path
@@ -261,7 +288,7 @@ $start.CreateNoWindow = $true
 $child = [System.Diagnostics.Process]::Start($start)
 $child.WaitForExit()
 exit $child.ExitCode
-`
+` : `sleep 30 & child=$!; printf '{"pid":%s}' "$child" > child.json; wait "$child"`
   const f = await fixture(t, [() => [delta('before stop'), shell('stop', command)], () => [delta('after restart')]])
   f.agent.followup(user('start'))
   let child
@@ -272,7 +299,7 @@ exit $child.ExitCode
     }
   }
   assert.ok(child?.pid, JSON.stringify(f.agent.session.deriveMessages()))
-  assert.equal(child.consoleAttached, false)
+  if (windows) assert.equal(child.consoleAttached, false)
   const { pid } = child
   process.kill(pid, 0)
   f.agent.cancel({ kind: 'user' })
@@ -286,7 +313,7 @@ exit $child.ExitCode
   assert.ok((await logged(f.dir)).some(e => e.type === 'tool/result' && e.callId === 'stop'))
 })
 
-test('Start-Process defaults to the shell console and accepts explicit window options', { timeout: 15_000 }, async t => {
+test('Start-Process defaults to the shell console and accepts explicit window options', { skip: !windows, timeout: 15_000 }, async t => {
   const childScript = `
 $ErrorActionPreference = 'Stop'
 ${consoleProbe}
@@ -315,17 +342,17 @@ Start-Process $pwsh -Verb Open -WhatIf
 
 test('foreground deadlines kill rather than promote; closed stdin and native error behavior', { timeout: 15_000 }, async t => {
   const f = await fixture(t, [
-    () => [delta('first'), shell('stdin', "if ([Console]::ReadLine() -eq $null) { 'stdin closed' }; $PSStyle.OutputRendering")],
-    () => [delta('second'), shell('timeout', 'Start-Sleep -Seconds 10', { timeoutMs: 300 })],
-    () => [delta('third'), shell('exit', "cmd.exe /c exit 9; if ($?) { 'unexpected success' }; \"native=$LASTEXITCODE\"; exit $LASTEXITCODE")],
-    () => [delta('fourth'), shell('background', "'must not run'", { run_in_background: true })],
+    () => [delta('first'), shell('stdin', windows ? "if ([Console]::ReadLine() -eq $null) { 'stdin closed' }; $PSStyle.OutputRendering" : "read -r line || echo 'stdin closed'")],
+    () => [delta('second'), shell('timeout', windows ? 'Start-Sleep -Seconds 10' : 'sleep 10', { timeoutMs: 300 })],
+    () => [delta('third'), shell('exit', windows ? "cmd.exe /c exit 9; if ($?) { 'unexpected success' }; \"native=$LASTEXITCODE\"; exit $LASTEXITCODE" : "echo native=9; exit 9")],
+    () => [delta('fourth'), shell('background', "echo 'must not run'", { run_in_background: true })],
     () => [delta('end')],
   ])
   f.agent.followup(user('check'))
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
   const outputs = f.requests.at(-1).messages.filter(m => m.role === 'tool').map(m => allText([m]).join(''))
-  assert.match(outputs[0], /stdin closed\r?\nPlainText/)
+  assert.match(outputs[0], windows ? /stdin closed\r?\nPlainText/ : /stdin closed/)
   assert.match(outputs[1], /\[timed out after 300ms\]/)
   assert.doesNotMatch(outputs[1], /moved to background/)
   assert.match(outputs[2], /native=9\r?\n+\[exit code: 9\]/)
@@ -334,11 +361,13 @@ test('foreground deadlines kill rather than promote; closed stdin and native err
 })
 
 test('cold session replay deduplicates archive lines and repairs a torn append', { timeout: 20_000 }, async t => {
-  const multiline = "1..700 | ForEach-Object { \"行 $_\" }; '<<<END:777>>>'; '<<<SEQ:777 tool/result>>>'"
+  const multiline = windows
+    ? "1..700 | ForEach-Object { \"行 $_\" }; '<<<END:777>>>'; '<<<SEQ:777 tool/result>>>'"
+    : "printf '行 %d\\n' {1..700}; echo '<<<END:777>>>'; echo '<<<SEQ:777 tool/result>>>'"
   const f = await fixture(t, [
     () => [delta('before'), shell('before', multiline)],
     () => [delta('turn one')],
-    () => [delta('middle'), shell('middle', "'2'.PadRight(18000, 'x')")],
+    () => [delta('middle'), shell('middle', windows ? "'2'.PadRight(18000, 'x')" : "printf 2; printf 'x%.0s' {1..17999}")],
     () => [delta('turn two')],
     () => [delta('turn three')],
   ])
@@ -370,7 +399,7 @@ test('cold session replay deduplicates archive lines and repairs a torn append',
 
 test('a resumed legacy session rebuilds its archive before any new tool call', { timeout: 20_000 }, async t => {
   const f = await fixture(t, [
-    () => [delta('before'), shell('legacy', "'legacy output'")], () => [delta('first answer')],
+    () => [delta('before'), shell('legacy', "echo 'legacy output'")], () => [delta('first answer')],
     () => [delta('second answer')],
   ])
   f.agent.followup(user('one'))
@@ -406,8 +435,8 @@ test('a resumed legacy session rebuilds its archive before any new tool call', {
 
 test('archives follow the session workdir across workspace changes', { timeout: 20_000 }, async t => {
   const f = await fixture(t, [
-    () => [shell('initial', "'from a command subdirectory'", { workdir: 'command-dir' })], () => [delta('first answer')],
-    () => [shell('moved', "'from the new workspace'")], () => [delta('second answer')],
+    () => [shell('initial', "echo 'from a command subdirectory'", { workdir: 'command-dir' })], () => [delta('first answer')],
+    () => [shell('moved', "echo 'from the new workspace'")], () => [delta('second answer')],
     () => [delta('third answer')],
   ])
   const commandDir = join(f.dir, 'command-dir')
@@ -434,14 +463,18 @@ test('archives follow the session workdir across workspace changes', { timeout: 
     [`[Earlier tool calls and outputs archived to: ${path}]`])
 })
 
-test('one model step can batch native pwsh calls, but DSH runs them in order', { timeout: 15_000 }, async t => {
+test('one model step can batch native shell calls, but DSH runs them in order', { timeout: 15_000 }, async t => {
   const f = await fixture(t, [() => [
-    shell('first', "Start-Sleep -Milliseconds 400; Set-Content -LiteralPath batch.txt -Value 'first'; 'first done'"),
-    call('second', 'pwsh', { description: 'Read and update the batch marker', command: "(Get-Content -LiteralPath batch.txt) + ' then second'; Set-Content -LiteralPath batch.txt -Value 'second'" }, 2),
-    call('third', 'pwsh', { description: 'Read the final batch marker', command: "(Get-Content -LiteralPath batch.txt) + ' then third'" }, 3),
+    shell('first', windows ? "Start-Sleep -Milliseconds 400; Set-Content -LiteralPath batch.txt -Value 'first'; 'first done'"
+      : "sleep 0.4; echo first > batch.txt; echo 'first done'"),
+    call('second', shellName, { description: 'Read and update the batch marker', command: windows
+      ? "(Get-Content -LiteralPath batch.txt) + ' then second'; Set-Content -LiteralPath batch.txt -Value 'second'"
+      : 'echo "$(cat batch.txt) then second"; echo second > batch.txt' }, 2),
+    call('third', shellName, { description: 'Read the final batch marker', command: windows
+      ? "(Get-Content -LiteralPath batch.txt) + ' then third'" : 'echo "$(cat batch.txt) then third"' }, 3),
   ], () => [delta('done')]])
   assert.equal(f.ctx.agentLoop.config.maxParallelToolCalls.get(), 10)
-  assert.equal(f.ctx.tools.get('pwsh', f.agent).isConcurrencySafe, undefined)
+  assert.equal(f.ctx.tools.get(shellName, f.agent).isConcurrencySafe, undefined)
   f.agent.followup(user('Run the batch'))
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
@@ -460,7 +493,7 @@ test('the real OpenAI-compatible adapter sends native startup context and stable
     const n = wire.push(JSON.parse(raw))
     const first = n === 1
     const delta = first ? { role: 'assistant', content: 'calling', tool_calls: [{ index: 0, id: 'call_fixture', type: 'function', function: {
-      name: 'pwsh', arguments: JSON.stringify({ description: 'Print fixture output', command: "'wire fixture'" }),
+      name: shellName, arguments: JSON.stringify({ description: 'Print fixture output', command: "echo 'wire fixture'" }),
     } }] } : { role: 'assistant', content: n === 2 ? 'reply' : 'done' }
     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
     for (const choice of [{ delta, finish_reason: null }, { delta: {}, finish_reason: first ? 'tool_calls' : 'stop' }]) {
@@ -481,7 +514,7 @@ test('the real OpenAI-compatible adapter sends native startup context and stable
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
   assert.equal(wire.length, 3)
-  assert.deepEqual(wire[0].tools.map(tool => tool.function.name).sort(), ['pwsh', 'read_image'])
+  assert.deepEqual(wire[0].tools.map(tool => tool.function.name).sort(), [shellName, 'read_image'])
   const initial = JSON.stringify(wire[0].messages)
   const afterFold = JSON.stringify(wire[2].messages)
   for (const payload of [initial, afterFold]) {
@@ -508,11 +541,11 @@ test('Responses replays signed whitespace, reasoning and paired tool results unt
   const zeroWidth = message('msg_zero_width', '\u200b')
   const reasoning = {
     id: 'rs_fixture', type: 'reasoning', encrypted_content: 'fixture-encrypted-content',
-    summary: [{ type: 'summary_text', text: 'Use PowerShell for the fixture.' }],
+    summary: [{ type: 'summary_text', text: 'Use the shell for the fixture.' }],
   }
   const tool = {
-    id: 'fc_fixture', type: 'function_call', call_id: 'call_fixture', name: 'pwsh', status: 'completed',
-    arguments: JSON.stringify({ description: 'Print fixture output', command: "'responses fixture'" }),
+    id: 'fc_fixture', type: 'function_call', call_id: 'call_fixture', name: shellName, status: 'completed',
+    arguments: JSON.stringify({ description: 'Print fixture output', command: "echo 'responses fixture'" }),
   }
   const server = createServer(async (req, res) => {
     let raw = ''
@@ -544,8 +577,8 @@ test('Responses replays signed whitespace, reasoning and paired tool results unt
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
   assert.equal(wire.length, 3)
-  const pwsh = wire[0].tools.find(tool => tool.name === 'pwsh')
-  assert.deepEqual(Object.keys(pwsh.parameters.properties).sort(), ['command', 'description', 'timeoutMs', 'workdir'])
+  const schema = wire[0].tools.find(tool => tool.name === shellName)
+  assert.deepEqual(Object.keys(schema.parameters.properties).sort(), ['command', 'description', 'timeoutMs', 'workdir'])
   assert.deepEqual(wire[1].input.slice(0, wire[0].input.length), wire[0].input)
   const [spaceWire, zeroWidthWire, reasoningWire, toolWire, resultWire] = wire[1].input.slice(wire[0].input.length)
   for (const [actual, expected] of [[spaceWire, space], [zeroWidthWire, zeroWidth]]) {

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Raw mode",
-    "description": "Windows 极简预设，仅开放原生 PowerShell 和图片读取，旧工具记录按会话归档到本机。"
+    "description": "极简预设，仅开放原生 Shell（Windows 使用 PowerShell，macOS 和 Linux 使用 Bash）和图片读取，旧工具记录按会话归档到本机。"
   }
 }

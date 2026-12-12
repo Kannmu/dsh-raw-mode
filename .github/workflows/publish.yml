@@ -17,8 +17,12 @@ concurrency:
 
 jobs:
   package:
-    name: Test and pack on Windows
-    runs-on: windows-2025
+    name: Test on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -31,7 +35,7 @@ jobs:
           node-version: '24'
           package-manager-cache: false
       - name: Validate release version
-        if: ${{ inputs.version != '' }}
+        if: ${{ runner.os == 'Windows' && inputs.version != '' }}
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ inputs.version }}
@@ -47,6 +51,7 @@ jobs:
           $latest = $metadata.'dist-tags'.latest
           if ($latest -cnotmatch $stable -or [version]$manifest.version -le [version]$latest) { throw "The new version must be newer than npm latest ($latest)." }
       - name: Make ripgrep available for tests
+        if: ${{ runner.os == 'Windows' }}
         shell: pwsh
         run: |
           if (Get-Command rg -ErrorAction SilentlyContinue) { exit 0 }
@@ -62,19 +67,21 @@ jobs:
           $rg.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - run: npm ci
       - run: npm run typecheck --if-present
-      - name: Run Windows tests
+      - name: Run native tool tests
         # Avoid the runner account's DOS short-name alias in workspace paths.
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
         run: npm test
       - name: Pack the tested source
+        if: ${{ runner.os == 'Windows' }}
         shell: pwsh
         run: |
           $out = Join-Path $env:RUNNER_TEMP 'npm-package'
           New-Item -ItemType Directory -Path $out | Out-Null
           npm pack --ignore-scripts --pack-destination $out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ runner.os == 'Windows' }}
         with:
           name: npm-package
           path: ${{ runner.temp }}/npm-package/*.tgz
