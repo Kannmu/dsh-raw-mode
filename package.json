@@ -1,6 +1,6 @@
 {
   "name": "dsh-raw-mode",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "A DeepSeek Harness preset with native shell, image and user question tools and temporary session archives",
   "type": "module",
   "main": "./index.js",
@@ -25,9 +25,10 @@
     "registry": "https://registry.npmjs.org/"
   },
   "engines": {
-    "dsh": ">=0.2.2-rc.5"
+    "dsh": ">=0.2.2-rc.5 || >=0.3.0-0"
   },
   "peerDependencies": {
+    "@deepseek-ai/dsh-agent-instructions": ">=0.2.2-rc.5 || >=0.2.3-0 || >=0.3.0-0",
     "@deepseek-ai/dsh-bash-sandbox": ">=0.2.2-rc.5 || >=0.2.3-0 || >=0.3.0-0",
     "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5 || >=0.2.3-0 || >=0.3.0-0",
     "@deepseek-ai/dsh-pwsh-sandbox": ">=0.2.2-rc.5 || >=0.2.3-0 || >=0.3.0-0",

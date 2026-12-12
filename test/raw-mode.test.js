@@ -37,7 +37,9 @@ const allText = messages => blocks(messages).filter(block => block.type === 'tex
 const user = (value, extra = []) => createUserMessage({ content: [text(value), ...extra], source: { kind: 'user' } })
 const delta = (value, index = 0) => ({ type: 'text-delta', index, text: value })
 const call = (id, name, args, index = 1) => ({ type: 'block-end', index, block: { type: 'tool-call', id, name, arguments: JSON.stringify(args) } })
-const shell = (id, command, args) => call(id, shellName, { description: 'Run isolated test fixture', command, ...args })
+const shellFields = windows ? ['command', 'timeout_s'] : ['command', 'description', 'timeoutMs', 'workdir']
+const shellArgs = command => windows ? { command } : { description: 'Run isolated test fixture', command }
+const shell = (id, command, args) => call(id, shellName, { ...shellArgs(command), ...args })
 const consoleProbe = `Add-Type -Name ConsoleProbe -Namespace RawMode -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow();'`
 const encodePwsh = script => Buffer.from(script, 'utf16le').toString('base64')
 
@@ -227,7 +229,7 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
     : "printf 'a%.0s' {1..9000}; printf '原文\\033[31mANSI\\033[0m'"
   const large = windows ? "[Console]::Write('HEAD' + ('界' * 25000) + 'TAIL')" : "printf HEAD; printf '界%.0s' {1..25000}; printf TAIL"
   const f = await fixture(t, [
-    () => [delta('开始'), shell('one', out, { timeoutMs: 600000, sandbox_permissions: 'require_escalated', justification: 'no wider' })],
+    () => [delta('开始'), shell('one', out, { ...(windows ? { timeout_s: 600 } : { timeoutMs: 600000 }), sandbox_permissions: 'require_escalated', justification: 'no wider' })],
     () => [delta('中间'), shell('two', large)],
     () => [delta('看图'), call('image', 'read_image', { file_path: 'pixel.png' })],
     () => [delta('完成'), call('blocked', 'unrelated_scoped', {})],
@@ -252,14 +254,22 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
     assert.deepEqual(tools.map(tool => tool.name).sort(), ['ask_user_question', shellName, 'read_image'])
     const schema = tools.find(tool => tool.name === shellName)
     const native = ctx.tools.get(shellName, agent)
-    assert.deepEqual(Object.keys(schema.parameters.properties).sort(), ['command', 'description', 'timeoutMs', 'workdir'])
+    assert.deepEqual(Object.keys(schema.parameters.properties).sort(), shellFields)
     assert.equal(schema.parameters.properties.command.description, windows ? 'PowerShell code to execute.' : 'Bash code to execute.')
     assert.ok(schema.description.length < 240)
-    assert.match(schema.description, /fresh foreground process with closed stdin/)
-    assert.match(schema.parameters.properties.timeoutMs.description, /120000.*14400000/)
-    const withoutProse = schema => ({ ...schema, properties: Object.fromEntries(Object.entries(schema.properties).map(([k, { description, ...constraints }]) => [k, constraints])) })
-    const nativeProperties = Object.fromEntries(Object.entries(native.parameters.properties).filter(([key]) => Object.hasOwn(schema.parameters.properties, key)))
-    assert.deepEqual(withoutProse(schema.parameters), withoutProse({ ...native.parameters, properties: nativeProperties }))
+    if (windows) {
+      assert.deepEqual(schema.parameters.required, ['command'])
+      assert.equal(schema.description, 'Run PowerShell 7 (-NoProfile, closed stdin). Long outputs are previewed and archived.')
+      const { description, ...seconds } = schema.parameters.properties.timeout_s
+      assert.deepEqual(seconds, { type: 'integer', minimum: 1, maximum: 14400 })
+      assert.match(description, /seconds .*14400.*120 seconds/)
+    } else {
+      assert.match(schema.description, /fresh foreground process with closed stdin/)
+      assert.match(schema.parameters.properties.timeoutMs.description, /120000.*14400000/)
+      const withoutProse = schema => ({ ...schema, properties: Object.fromEntries(Object.entries(schema.properties).map(([k, { description, ...constraints }]) => [k, constraints])) })
+      const nativeProperties = Object.fromEntries(Object.entries(native.parameters.properties).filter(([key]) => Object.hasOwn(schema.parameters.properties, key)))
+      assert.deepEqual(withoutProse(schema.parameters), withoutProse({ ...native.parameters, properties: nativeProperties }))
+    }
     assert.deepEqual(messages[0].content, [text(sys)])
     assert.ok(messages.every(m => ['system-prompt', 'user', 'runtime-context', 'model', 'tool'].includes(m.source.kind)))
     if (i > 0) assert.deepEqual(messages.slice(0, requests[i - 1].messages.length), requests[i - 1].messages)
@@ -276,7 +286,9 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   await agent.whenIdle()
   assert.deepEqual(errors, [])
   assert.deepEqual(allText(requests[5].messages.filter(m => m.source.kind !== 'runtime-context')).filter(s => !s.startsWith('[Earlier')), [sys, '第一条 原样  ', '开始', '中间', '看图', '完成', '最终回复', '第二条'])
-  assert.ok(!blocks(requests[5].messages).some(block => ['tool-call', 'reasoning', 'image'].includes(block.type)))
+  assert.ok(!blocks(requests[5].messages).some(block => ['tool-call', 'reasoning'].includes(block.type)))
+  assert.deepEqual(requests[5].messages.filter(m => m.source.kind === 'user')[0], requests[0].messages.find(m => m.source.kind === 'user'))
+  assert.equal(blocks(requests[5].messages).filter(block => block.type === 'image').length, 1)
   const history = await logged(dir)
   assert.ok(history.some(e => e.type === 'tool/call' && e.callId === 'one' && e.body.includes('require_escalated')))
   assert.ok(history.some(e => e.type === 'tool/result' && e.body.includes('[image]')))
@@ -302,6 +314,11 @@ test('75% pressure uses the projected history through consecutive folds', { time
   f.agent.followup(user('start'))
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
+  for (const request of f.requests) {
+    assert.deepEqual(request.tools, f.requests[0].tools)
+    assert.deepEqual(request.toolHistory.tools, f.requests[0].tools)
+    assert.deepEqual(request.messages[0], f.requests[0].messages[0])
+  }
   const ids = request => blocks(request.messages).filter(block => block.type === 'tool-call').map(block => block.id)
   assert.deepEqual(f.requests.slice(1).map(ids), [
     ['batch-1'], ['batch-1', 'batch-2'], ['batch-2', 'batch-3'],
@@ -314,6 +331,46 @@ test('75% pressure uses the projected history through consecutive folds', { time
   assert.deepEqual(f.errors, [])
   assert.deepEqual(ids(f.requests[6]), [])
   assert.deepEqual((await logged(f.dir)).filter(e => e.type === 'tool/result').map(e => e.callId), [1, 2, 3, 4, 5].map(n => `batch-${n}`))
+})
+
+test('fold reloads instructions on edits, deletion and workspace change; replay does not read disk', async t => {
+  const f = await fixture(t, [
+    () => [delta('progress'), shell('first', 'echo obsolete')], () => [delta('answer')],
+    () => [delta('second')], () => [delta('third')], () => [delta('fourth')],
+  ])
+  const file = join(f.dir, 'AGENTS.md')
+  const send = async prompt => {
+    f.agent.followup(user(prompt))
+    await f.agent.whenIdle()
+    assert.deepEqual(f.errors, [])
+    const request = f.requests.at(-1)
+    assert.deepEqual(request.tools, f.requests[0].tools)
+    assert.equal(request.messages.filter(m => m.source.kind === 'runtime-context').length, 1)
+    return allText(request.messages).join('\n')
+  }
+  await writeFile(file, 'first baseline')
+  assert.match(await send('one'), /first baseline/)
+  await writeFile(file, 'new baseline')
+  const second = await send('two')
+  assert.doesNotMatch(second, /first baseline|obsolete/)
+  assert.equal(second.match(/new baseline/g)?.length, 1)
+  await rm(file)
+  assert.doesNotMatch(await send('three'), /first baseline|new baseline/)
+  const other = join(f.dir, 'other')
+  await mkdir(other)
+  await writeFile(join(other, 'AGENTS.md'), 'other rule')
+  await f.ctx.workingDirectory.set(f.agent, other)
+  const last = await send('four')
+  assert.ok(last.includes(JSON.stringify(other)))
+  assert.match(last, /other rule/)
+  assert.deepEqual(allText(f.requests.at(-1).messages.filter(m => ['user', 'model'].includes(m.source.kind))),
+    ['one', 'progress', 'answer', 'two', 'second', 'three', 'third', 'four'])
+  const seed = f.agent.session.snapshotEvents()
+  const surface = f.agent.session.deriveMessages()
+  await f.handle.dispose()
+  await writeFile(join(other, 'AGENTS.md'), 'not part of replay')
+  const replay = await f.start(seed)
+  assert.deepEqual(replay.agent.session.deriveMessages(), surface)
 })
 
 test('cached provider usage triggers a fold before local estimates, then resets', { timeout: 15_000 }, async t => {
@@ -340,17 +397,28 @@ test('overflow retries only after folding and stops if the same step still overf
     () => [delta('progress'), shell('old', 'echo old')],
     () => [shell('last-2', 'echo two')],
     () => [shell('last-1', 'echo three')],
-    overflow, overflow, () => [delta('unexpected retry')],
+    async () => {
+      await writeFile(join(f.dir, 'AGENTS.md'), 'updated between attempts')
+      return overflow()
+    }, overflow, () => [delta('unexpected retry')],
   ])
+  await writeFile(join(f.dir, 'AGENTS.md'), 'before overflow')
   f.ctx.on('agent/request-error', async () => ({ kind: 'retry' }))
   f.agent.followup(user('start'))
   await f.agent.whenIdle()
   assert.equal(f.requests.length, 5)
   assert.equal(f.errors.length, 1)
   assert.equal(f.errors[0].code, failure.code)
+  assert.deepEqual(f.requests[4].tools, f.requests[0].tools)
+  assert.deepEqual(f.requests[4].toolHistory.tools, f.requests[0].tools)
   const retry = f.requests[4].messages
   assert.deepEqual(retry.filter(m => m.role === 'tool').map(m => m.toolCallId), ['last-2', 'last-1'])
   assert.ok(allText(retry).includes('progress'))
+  assert.deepEqual(retry[0], f.requests[0].messages[0])
+  assert.match(allText(retry).join(''), /updated between attempts/)
+  assert.doesNotMatch(allText(retry).join(''), /before overflow/)
+  assert.equal(retry.filter(m => m.source.kind === 'runtime-context').length, 1)
+  assert.ok(allText(retry).join('').includes(archivePath(f.dir)))
   assert.deepEqual((await logged(f.dir)).filter(e => e.type === 'tool/result').map(e => e.callId), ['old'])
 })
 
@@ -428,10 +496,44 @@ Start-Process $pwsh -Verb Open -WhatIf
   assert.doesNotMatch(output, /\[exit code:/)
 })
 
+test('pwsh validates seconds and ignores obsolete native arguments', { skip: !windows }, async t => {
+  const invalid = [0, 1.5, '10', null, 14401]
+  const f = await fixture(t, [
+    ...invalid.map((timeout_s, i) => () => [shell(`invalid-${i}`, "'must not run'", { timeout_s })]),
+    () => [shell('valid', "'ran in workspace'", { timeout_s: 14400, timeoutMs: 1, workdir: 'does-not-exist' })],
+    () => [delta('done')],
+  ])
+  f.agent.followup(user('check timeout_s'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  const outputs = allText(f.requests.at(-1).messages.filter(m => m.role === 'tool'))
+  assert.equal(outputs.length, invalid.length + 1)
+  for (const output of outputs.slice(0, -1)) assert.match(output, /timeout_s must be an integer from 1 to 14400 seconds/)
+  assert.match(outputs.at(-1), /ran in workspace/)
+})
+
+test('pwsh resolves installed ripgrep and searches the fold archive', { skip: !windows, timeout: 15000 }, async t => {
+  const originalPath = process.env.PATH
+  const f = await fixture(t, [
+    () => [shell('save', "'find this archived line'")], () => [delta('saved')],
+    () => [shell('search', `rg --version; rg -n '^find this archived line\\r?$' -- '${archivePath(f.dir).replaceAll("'", "''")}'`)],
+    () => [delta('done')],
+  ])
+  for (const prompt of ['save', 'search']) {
+    f.agent.followup(user(prompt))
+    await f.agent.whenIdle()
+  }
+  assert.deepEqual(f.errors, [])
+  const output = allText(f.requests.at(-1).messages.filter(m => m.role === 'tool')).join('')
+  assert.match(output, /ripgrep \d+/)
+  assert.match(output, /\d+:find this archived line/)
+  assert.equal(process.env.PATH, originalPath)
+})
+
 test('foreground deadlines kill rather than promote; closed stdin and native error behavior', { timeout: 15_000 }, async t => {
   const f = await fixture(t, [
-    () => [delta('first'), shell('stdin', windows ? "if ([Console]::ReadLine() -eq $null) { 'stdin closed' }; $PSStyle.OutputRendering" : "read -r line || echo 'stdin closed'")],
-    () => [delta('second'), shell('timeout', windows ? 'Start-Sleep -Seconds 10' : 'sleep 10', { timeoutMs: 300 })],
+    () => [delta('first'), shell('stdin', windows ? "if ([Console]::ReadLine() -eq $null) { 'stdin closed' }; $PSStyle.OutputRendering; [Environment]::GetCommandLineArgs() | Select-Object -First 5" : "read -r line || echo 'stdin closed'")],
+    () => [delta('second'), shell('timeout', windows ? 'Start-Sleep -Seconds 10' : 'sleep 10', windows ? { timeout_s: 1 } : { timeoutMs: 300 })],
     () => [delta('third'), shell('exit', windows ? "cmd.exe /c exit 9; if ($?) { 'unexpected success' }; \"native=$LASTEXITCODE\"; exit $LASTEXITCODE" : "echo native=9; exit 9")],
     () => [delta('fourth'), shell('background', "echo 'must not run'", { run_in_background: true })],
     () => [delta('end')],
@@ -441,7 +543,8 @@ test('foreground deadlines kill rather than promote; closed stdin and native err
   assert.deepEqual(f.errors, [])
   const outputs = f.requests.at(-1).messages.filter(m => m.role === 'tool').map(m => allText([m]).join(''))
   assert.match(outputs[0], windows ? /stdin closed\r?\nPlainText/ : /stdin closed/)
-  assert.match(outputs[1], /\[timed out after 300ms\]/)
+  if (windows) assert.match(outputs[0], /^-NoProfile\r?$/im)
+  assert.match(outputs[1], windows ? /\[timed out after 1000ms\]/ : /\[timed out after 300ms\]/)
   assert.doesNotMatch(outputs[1], /moved to background/)
   assert.match(outputs[2], /native=9\r?\n+\[exit code: 9\]/)
   assert.doesNotMatch(outputs[2], /NativeCommandExitException|unexpected success/)
@@ -546,7 +649,7 @@ test('the real OpenAI-compatible adapter sends native startup context and stable
     const n = wire.push(JSON.parse(raw))
     const first = n === 1
     const delta = first ? { role: 'assistant', content: 'calling', tool_calls: [{ index: 0, id: 'call_fixture', type: 'function', function: {
-      name: shellName, arguments: JSON.stringify({ description: 'Print fixture output', command: "echo 'wire fixture'" }),
+      name: shellName, arguments: JSON.stringify(shellArgs("echo 'wire fixture'")),
     } }] } : { role: 'assistant', content: n === 2 ? 'reply' : 'done' }
     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
     for (const choice of [{ delta, finish_reason: null }, { delta: {}, finish_reason: first ? 'tool_calls' : 'stop' }]) {
@@ -568,6 +671,9 @@ test('the real OpenAI-compatible adapter sends native startup context and stable
   assert.deepEqual(f.errors, [])
   assert.equal(wire.length, 3)
   assert.deepEqual(wire[0].tools.map(tool => tool.function.name).sort(), ['ask_user_question', shellName, 'read_image'])
+  assert.deepEqual(wire[2].tools, wire[0].tools)
+  assert.deepEqual(wire[2].messages[0], wire[0].messages[0])
+  assert.ok(JSON.stringify(wire[2].messages).includes(JSON.stringify(archivePath(f.dir)).slice(1, -1)))
   const initial = JSON.stringify(wire[0].messages)
   const afterFold = JSON.stringify(wire[2].messages)
   for (const payload of [initial, afterFold]) {
@@ -598,7 +704,7 @@ test('Responses replays signed whitespace, reasoning and paired tool results unt
   }
   const tool = {
     id: 'fc_fixture', type: 'function_call', call_id: 'call_fixture', name: shellName, status: 'completed',
-    arguments: JSON.stringify({ description: 'Print fixture output', command: "echo 'responses fixture'" }),
+    arguments: JSON.stringify(shellArgs("echo 'responses fixture'")),
   }
   const server = createServer(async (req, res) => {
     let raw = ''
@@ -630,8 +736,12 @@ test('Responses replays signed whitespace, reasoning and paired tool results unt
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
   assert.equal(wire.length, 3)
+  assert.deepEqual(wire[2].tools, wire[0].tools)
+  for (const request of [wire[0], wire[2]]) {
+    assert.match(JSON.stringify([request.instructions, request.input]), /You are running in/)
+  }
   const schema = wire[0].tools.find(tool => tool.name === shellName)
-  assert.deepEqual(Object.keys(schema.parameters.properties).sort(), ['command', 'description', 'timeoutMs', 'workdir'])
+  assert.deepEqual(Object.keys(schema.parameters.properties).sort(), shellFields)
   assert.deepEqual(wire[1].input.slice(0, wire[0].input.length), wire[0].input)
   const [spaceWire, zeroWidthWire, reasoningWire, toolWire, resultWire] = wire[1].input.slice(wire[0].input.length)
   for (const [actual, expected] of [[spaceWire, space], [zeroWidthWire, zeroWidth]]) {
