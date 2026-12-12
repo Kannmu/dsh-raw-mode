@@ -173,7 +173,7 @@ function keepAfter(session, nodes) {
   return first
 }
 
-function projectedTokens(ctx, messages, provider, model, header) {
+function projectedTokens(ctx, messages, provider, model, header, anchor) {
   const pricing = ctx.llm.imageRequestPricing(provider, model)
   const images = pricing ? messages.flatMap(message => message.content.filter(block => block.type === 'image')) : []
   const prices = images.length ? pricing.priceImages(images) : []
@@ -189,14 +189,20 @@ function projectedTokens(ctx, messages, provider, model, header) {
       return { type: 'text', text: price.text }
     })
     total += ctx.tokenMeter.estimateMessage({ ...message, content })
+    // Correct only the latest successful prefix. Later tool results and pending input still add to it.
+    if (message === anchor?.message && anchor.usage) {
+      const usage = anchor.usage
+      const used = usage.totalTokens ?? (usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0) + usage.outputTokens)
+      total = Math.max(total, used - visual)
+    }
   }
   return total + visual
 }
 
-export async function fold(ctx, { agent: { session }, signal, modelSelection }, pending) {
+export async function fold(ctx, { agent: { session }, signal, modelSelection }, pending, overflow = false) {
   const nodes = session.surface.nodes.map(seq => [seq, session.deriveEventMessage(session.eventAt(seq))])
   const newInput = pending.some(human)
-  if (!newInput) {
+  if (!newInput && !overflow) {
     const { provider, model } = modelSelection
     const prior = session.requestContext()
     const header = session.requestHeader()
@@ -206,9 +212,10 @@ export async function fold(ctx, { agent: { session }, signal, modelSelection }, 
     if (!window) return false
     const reserve = (sameModel ? header?.config.maxTokens : undefined) ?? info?.defaultMaxTokens ?? 0
     const messages = [...nodes.map(([, message]) => message).filter(Boolean), ...pending]
-    // The Host meter anchors to provider usage but replays the original surface.
-    // Raw Mode needs only the current, projected request and pending additions.
-    if (projectedTokens(ctx, messages, provider, model, header) + reserve < window * 0.75) return false
+    // Provider usage anchors the last successful prefix; pending input remains locally estimated.
+    const last = sameModel && nodes.findLast(([, message]) => message?.role === 'assistant')
+    const anchor = last ? session.eventAt(last[0]).data : undefined
+    if (projectedTokens(ctx, messages, provider, model, header, anchor) + reserve < window * 0.75) return false
   }
   const through = (newInput ? session.seq : keepAfter(session, nodes)) - 1
   const shouldFold = nodes.some(([seq, message]) => seq <= through && retained(message) !== message)
@@ -274,7 +281,12 @@ export default class RawMode extends SandboxExecutor {
       }
       return { kind: 'accept', value: result.value }
     }, { prepend: true })
-    ctx.on('agent/request-error', ({ failure }, next) => failure.code === 'IMAGE_OFFLOAD_REQUIRED' ? Promise.resolve(undefined) : next(), { prepend: true })
+    ctx.on('agent/request-error', async (payload, next) => {
+      if (payload.failure.code === 'IMAGE_OFFLOAD_REQUIRED') return
+      if (payload.failure.code !== 'CONTEXT_WINDOW_EXCEEDED') return next()
+      // Retries skip pre-step. Never let an always-retry policy resend the unchanged request.
+      if (await fold(ctx, payload, [], true)) return { kind: 'retry' }
+    }, { prepend: true })
   }
 
   async execute(spec) {

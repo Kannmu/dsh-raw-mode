@@ -1,6 +1,6 @@
 {
   "name": "dsh-raw-mode",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "A DeepSeek Harness preset with native shell, image and user question tools and temporary session archives",
   "type": "module",
   "main": "./index.js",

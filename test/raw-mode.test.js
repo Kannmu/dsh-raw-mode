@@ -316,6 +316,44 @@ test('75% pressure uses the projected history through consecutive folds', { time
   assert.deepEqual((await logged(f.dir)).filter(e => e.type === 'tool/result').map(e => e.callId), [1, 2, 3, 4, 5].map(n => `batch-${n}`))
 })
 
+test('cached provider usage triggers a fold before local estimates, then resets', { timeout: 15_000 }, async t => {
+  const f = await fixture(t, [
+    () => [shell('old', 'echo old')],
+    () => [shell('second', 'echo second')],
+    () => [shell('third', 'echo third'), { type: 'usage', usage: { inputTokens: 963, cacheReadTokens: 276626, outputTokens: 1353 } }],
+    () => [shell('fourth', 'echo fourth')],
+    () => [delta('done')],
+  ], 272_000)
+  f.agent.followup(user('start'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  const results = request => request.messages.filter(m => m.role === 'tool').map(m => m.toolCallId)
+  assert.deepEqual(results(f.requests[3]), ['second', 'third'])
+  assert.deepEqual(results(f.requests[4]), ['second', 'third', 'fourth'])
+  assert.deepEqual((await logged(f.dir)).filter(e => e.type === 'tool/result').map(e => e.callId), ['old'])
+})
+
+test('overflow retries only after folding and stops if the same step still overflows', { timeout: 15_000 }, async t => {
+  const failure = { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'context overflow' }
+  const overflow = () => [{ type: 'finish', reason: { kind: 'error', failure } }]
+  const f = await fixture(t, [
+    () => [delta('progress'), shell('old', 'echo old')],
+    () => [shell('last-2', 'echo two')],
+    () => [shell('last-1', 'echo three')],
+    overflow, overflow, () => [delta('unexpected retry')],
+  ])
+  f.ctx.on('agent/request-error', async () => ({ kind: 'retry' }))
+  f.agent.followup(user('start'))
+  await f.agent.whenIdle()
+  assert.equal(f.requests.length, 5)
+  assert.equal(f.errors.length, 1)
+  assert.equal(f.errors[0].code, failure.code)
+  const retry = f.requests[4].messages
+  assert.deepEqual(retry.filter(m => m.role === 'tool').map(m => m.toolCallId), ['last-2', 'last-1'])
+  assert.ok(allText(retry).includes('progress'))
+  assert.deepEqual((await logged(f.dir)).filter(e => e.type === 'tool/result').map(e => e.callId), ['old'])
+})
+
 test('stop cancels native process tree and next input archives the interrupted step', { timeout: 25_000 }, async t => {
   const childScript = `
 $ErrorActionPreference = 'Stop'
