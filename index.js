@@ -49,7 +49,7 @@ export function describeShell(schema, config) {
     required: ['command'],
   }
   const description = windows
-    ? 'Run PowerShell 7 (-NoProfile, closed stdin). Long outputs are previewed and archived.'
+    ? 'Run PowerShell 7 (-NoProfile, closed stdin). Each invocation starts in the host-provided current working directory. Long outputs are previewed and archived.'
     : 'Run Bash (closed stdin). Long outputs are previewed and archived.'
   return { ...schema, description, parameters }
 }

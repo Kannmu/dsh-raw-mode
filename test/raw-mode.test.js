@@ -132,7 +132,7 @@ async function logged(dir) {
 
 function assertShellSchema(schema, name) {
   assert.equal(schema.description, name === 'pwsh'
-    ? 'Run PowerShell 7 (-NoProfile, closed stdin). Long outputs are previewed and archived.'
+    ? 'Run PowerShell 7 (-NoProfile, closed stdin). Each invocation starts in the host-provided current working directory. Long outputs are previewed and archived.'
     : 'Run Bash (closed stdin). Long outputs are previewed and archived.')
   assert.deepEqual(schema.parameters.required, ['command'])
   assert.deepEqual(schema.parameters.properties, {
