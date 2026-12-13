@@ -237,7 +237,10 @@ async function refreshContext(ctx, agent, nodes, pending, signal) {
   const updates = pending.filter(instructions)
   const matches = message => message.content.length === 1 && message.content[0].text === baseline?.text
   const prior = nodes.filter(([, message]) => instructions(message))
-  if (!updates.length && prior.length === 1 && matches(prior[0][1])) return refresh
+  if (!updates.length) {
+    if (!prior.length && !baseline?.text) return refresh
+    if (prior.length === 1 && matches(prior[0][1])) return refresh
+  }
 
   // DSH reads change metadata from original events (including removals). Keep
   // those events in the journal but expose only the freshly rendered baseline.
@@ -275,7 +278,7 @@ export async function fold(ctx, { agent, signal, modelSelection }, pending, over
       if (estimatedInput < (window - reserve) * 0.85) return false
     }
   }
-  const maxSteps = newInput || overflow >= 2 ? 0 : overflow ? 1 : 4
+  const maxSteps = newInput || overflow >= 2 ? 0 : 1
   let through = keepAfter(session, nodes, maxSteps) - 1
   const canFold = ([seq, message]) => seq <= through && retained(message) !== message
   let shouldFold = nodes.some(canFold)
@@ -285,15 +288,25 @@ export async function fold(ctx, { agent, signal, modelSelection }, pending, over
   }
   const followup = newInput && nodes.some(([seq]) => human(original(session.eventAt(seq))))
   if (!shouldFold && !followup) return false
-  const path = shouldFold ? await archive(session, through, ctx.attachments, sessionSpills.get(session)) : undefined
-  signal.throwIfAborted()
-  const noticeSeq = path ? session.seq : null
-  if (path) {
-    session.append('user/message', createUserMessage({
-      source: { kind: MARKER }, content: [{ type: 'text', text: `[Earlier tool calls and outputs archived to: ${path}]` }],
-    }), { surfaceOp: 'append' })
+  let path
+  let noticeSeq = null
+  let refresh
+  if (!shouldFold && followup) {
+    refresh = await refreshContext(ctx, agent, nodes, pending, signal)
+    signal.throwIfAborted()
+    if (!refresh.instructionsBefore) return false
+  } else {
+    path = shouldFold ? await archive(session, through, ctx.attachments, sessionSpills.get(session)) : undefined
+    signal.throwIfAborted()
+    noticeSeq = path ? session.seq : null
+    if (path) {
+      session.append('user/message', createUserMessage({
+        source: { kind: MARKER }, content: [{ type: 'text', text: `[Earlier tool calls and outputs archived to: ${path}]` }],
+      }), { surfaceOp: 'append' })
+    }
+    refresh = await refreshContext(ctx, agent, nodes, pending, signal)
+    signal.throwIfAborted()
   }
-  const refresh = await refreshContext(ctx, agent, nodes, pending, signal)
   // A projection increments surface.contentGeneration. DSH therefore rebuilds
   // request/header (including the active schemas) even when retries skip pre-step.
   appendPluginRecord(session, RECORD, { through, noticeSeq, refresh })

@@ -311,7 +311,88 @@ test('spills preserve literal stream markers, UTF-8, split ANSI escapes and late
   assert.deepEqual((await logged(dir)).map(e => e.body), ['both', 'only', 'expired'].map(id => `Call ID: ${id}\nError: no\npreview\nafter`))
 })
 
-// PRESSURE_CASES
+test('repeated context pressure archives older steps and keeps the latest complete tool batch', { timeout: 25_000 }, async t => {
+  const f = await fixture(t, [
+    ...Array.from({ length: 7 }, (_, i) => () => {
+      const step = i + 1
+      const chunks = [delta(`progress ${step}  `), shell(`step-${step}`, `echo output-${step}`)]
+      if (step === 5 || step === 7) {
+        chunks.push(call(`batch-${step}`, shellName, { command: `echo batch-output-${step}` }, 2))
+        chunks.push({ type: 'usage', usage: { inputTokens: 90_000, outputTokens: 20 } })
+      }
+      return chunks
+    }),
+    () => [delta('done')],
+  ])
+  f.agent.followup(user('start  '))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  assert.equal(f.requests.length, 8)
+
+  const events = f.agent.session.snapshotEvents()
+  const folds = events.filter(event => event.type === 'plugin:raw-mode/archive')
+  assert.equal(folds.length, 2)
+  const notice = `[Earlier tool calls and outputs archived to: ${archivePath(f.dir)}]`
+  const notices = []
+  for (const [i, step] of [5, 7].entries()) {
+    const messages = f.requests[step].messages.slice(1) // leading system prompt
+    const prose = Array.from({ length: step }, (_, i) => `progress ${i + 1}  `)
+    assert.deepEqual(messages.slice(0, step).map(m => m.content), ['start  ', ...prose.slice(0, -1)].map(value => [text(value)]))
+    const [assistant, ...tail] = messages.slice(step)
+    assert.equal(assistant.role, 'assistant')
+    assert.deepEqual(allText([assistant]), prose.slice(-1))
+    const ids = [`step-${step}`, `batch-${step}`]
+    assert.deepEqual(assistant.content.filter(block => block.type === 'tool-call').map(block => block.id), ids)
+    // DSH preserves role and identity in message projections. The notice is appended.
+    const [first, second, marker] = tail
+    assert.equal(tail.length, 3)
+    assert.deepEqual([first, second].map(m => [m.role, m.toolCallId]), ids.map(id => ['tool', id]))
+    assert.deepEqual([marker.role, marker.source.kind, marker.content], ['user', 'raw-mode-archive', [text(notice)]])
+    assert.equal(marker.id, events[folds[i].data.noticeSeq].data.id)
+    notices.push(marker.id)
+  }
+  assert.notEqual(notices[0], notices[1])
+  const history = await logged(f.dir)
+  const expected = ['step-1', 'step-2', 'step-3', 'step-4', 'step-5', 'batch-5', 'step-6']
+  assert.deepEqual(history.filter(e => e.type === 'tool/call').map(e => e.callId), expected)
+  const results = history.filter(e => e.type === 'tool/result')
+  assert.deepEqual(results.map(e => e.callId), expected)
+  for (const { body, callId } of results) {
+    assert.ok(body.includes(callId.replace('step-', 'output-').replace('batch-', 'batch-output-')))
+  }
+  assert.deepEqual(history.filter(e => e.type === 'assistant/message').flatMap(e => [...e.body.matchAll(/^Call ID: (.*)$/gm)].map(match => match[1])), expected)
+
+  const surface = JSON.stringify(f.agent.session.deriveMessages())
+  await f.handle.dispose()
+  const replay = await f.start(JSON.parse(JSON.stringify(events)))
+  assert.equal(JSON.stringify(replay.agent.session.deriveMessages()), surface)
+})
+
+test('unchanged text-only follow-ups continue the request series', async t => {
+  for (const baseline of [undefined, 'Stable workspace instruction']) {
+    await t.test(baseline ? 'unchanged instructions' : 'no instructions', async t => {
+      const f = await fixture(t, [() => [delta('first  ')], () => [delta('second  ')], () => [delta('third  ')]])
+      if (baseline) await writeFile(join(f.dir, 'AGENTS.md'), baseline)
+      for (const prompt of ['one  ', 'two  ', 'three  ']) {
+        f.agent.followup(user(prompt))
+        await f.agent.whenIdle()
+      }
+      assert.deepEqual(f.errors, [])
+      assert.equal(f.requests.length, 3)
+      for (const [i, { messages }] of f.requests.entries()) {
+        if (i > 0) assert.deepEqual(messages.slice(0, -2), f.requests[i - 1].messages)
+        assert.equal(messages.filter(m => m.source.kind === 'agent-instructions').length, baseline ? 1 : 0)
+      }
+      const events = f.agent.session.snapshotEvents()
+      assert.ok(!events.some(event => event.type === 'plugin:raw-mode/archive'))
+      const headers = events.filter(event => event.type === 'request/header')
+      assert.deepEqual(headers.map(event => event.data.reason), ['initial'])
+      assert.ok(!headers[0].data.startsSeries)
+      await assert.rejects(readFile(archivePath(f.dir)), { code: 'ENOENT' })
+    })
+  }
+})
+
 test('fold reloads instructions on edits, deletion and workspace change; replay does not read disk', async t => {
   const f = await fixture(t, [
     () => [delta('progress'), shell('first', 'echo obsolete')], () => [delta('answer')],
@@ -352,7 +433,32 @@ test('fold reloads instructions on edits, deletion and workspace change; replay 
   assert.deepEqual(replay.agent.session.deriveMessages(), surface)
 })
 
-// OVERFLOW_CASES
+test('overflow retries step retention from one to zero, skipping one when it cannot fold', { timeout: 15_000 }, async t => {
+  for (const { code, earlierStep } of [
+    { code: 'CONTEXT_WINDOW_EXCEEDED', earlierStep: true },
+    { code: 'IMAGE_OFFLOAD_REQUIRED', earlierStep: false },
+  ]) {
+    await t.test(code, async t => {
+      const overflow = () => [{ type: 'finish', reason: { kind: 'error', failure: { code, message: 'fixture overflow' } } }]
+      const f = await fixture(t, [
+        ...(earlierStep ? [() => [shell('old', 'echo old')]] : []),
+        () => [shell('latest', 'echo latest')],
+        overflow,
+        ...(earlierStep ? [overflow] : []),
+        () => [delta('done')],
+      ])
+      f.agent.followup(user('start'))
+      await f.agent.whenIdle()
+      assert.deepEqual(f.errors, [])
+      const resultIds = ({ messages }) => messages.filter(m => m.role === 'tool').map(m => m.toolCallId)
+      assert.deepEqual(f.requests.map(resultIds), earlierStep ? [[], ['old'], ['old', 'latest'], ['latest'], []] : [[], ['latest'], []])
+      const events = f.agent.session.snapshotEvents()
+      assert.equal(events.filter(event => event.type === 'plugin:raw-mode/archive').length, earlierStep ? 2 : 1)
+      assert.deepEqual((await logged(f.dir)).filter(e => e.type === 'tool/result').map(e => e.callId), earlierStep ? ['old', 'latest'] : ['latest'])
+    })
+  }
+})
+
 test('stop cancels native process tree and next input archives the interrupted step', { timeout: 25_000 }, async t => {
   const childScript = `
 $ErrorActionPreference = 'Stop'
