@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { open } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { StringDecoder } from 'node:string_decoder'
@@ -5,6 +6,7 @@ import { stripVTControlCharacters } from 'node:util'
 import { loadBaselineInstructions } from '@deepseek-ai/dsh-agent-instructions'
 import SandboxBashExecutor from '@deepseek-ai/dsh-bash-sandbox'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { lastAssistantStreamChunk } from '@deepseek-ai/dsh-llm/assistant-stream'
 import SandboxPwshExecutor from '@deepseek-ai/dsh-pwsh-sandbox'
 import * as sessionApi from '@deepseek-ai/dsh-session'
 import { estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
@@ -18,27 +20,26 @@ const RECORD = 'plugin:raw-mode/archive'
 const MARKER = 'raw-mode-archive'
 const windows = process.platform === 'win32'
 const shellName = windows ? 'pwsh' : 'bash'
-const ASK = 'ask_user_question'
-const TOOLS = new Set([shellName, 'read_image', ASK])
-const PREVIEW = 12 * 1024
-const BASH_FIELDS = new Set(['description', 'command', 'timeoutMs', 'workdir'])
-const escalationHint = /\n\[sandbox: escalation available — retry this exact command once with sandbox_permissions \(the narrowest wider mode that suffices\) \+ justification; the approval prompt asks the user\](?=(?:\n\[(?:timed out after|stopped:|killed by signal:|exit code:) [^\n]*\])*$)/
+const TOOLS = new Set([shellName, 'read_image'])
+const PREVIEW = 24 * 1024
+const activeCall = new AsyncLocalStorage()
+const pendingSpills = new WeakMap()
+const sessionSpills = new WeakMap()
+const retries = new WeakMap()
 const human = message => message?.source?.kind === 'user'
 const instructions = message => message?.source.kind === 'agent-instructions'
-const runtime = message => message?.source.kind === 'runtime-context'
-const nativeContext = message => instructions(message) || runtime(message)
+const nativeContext = message => instructions(message)
 const admitted = message => human(message) || nativeContext(message)
 
-const pwshDescription = 'Run PowerShell 7 (-NoProfile, closed stdin). Long outputs are previewed and archived.'
 const maxTimeoutSeconds = config => Math.floor(config.maxTimeoutMs.get() / 1000)
 
-function describePwsh(schema, config) {
+export function describeShell(schema, config) {
   const maximum = maxTimeoutSeconds(config)
   const defaultSeconds = Math.min(config.timeoutMs.get(), config.maxTimeoutMs.get()) / 1000
   const parameters = {
     ...schema.parameters,
     properties: {
-      command: { ...schema.parameters.properties.command, description: 'PowerShell code to execute.' },
+      command: { type: 'string' },
       timeout_s: {
         type: 'integer', minimum: 1, maximum,
         description: `Deadline in seconds (1–${maximum}). Pass only to override the default of ${defaultSeconds} seconds.`,
@@ -46,12 +47,15 @@ function describePwsh(schema, config) {
     },
     required: ['command'],
   }
-  return { ...schema, description: pwshDescription, parameters }
+  const description = windows
+    ? 'Run PowerShell 7 (-NoProfile, closed stdin). Long outputs are previewed and archived.'
+    : 'Run Bash (closed stdin). Long outputs are previewed and archived.'
+  return { ...schema, description, parameters }
 }
 
-function preparePwshArgs(exec, config) {
-  if (exec.name !== 'pwsh' || !exec.arguments || typeof exec.arguments !== 'object' || Array.isArray(exec.arguments)) return
-  const { sandbox_permissions: _mode, justification: _reason, workdir: _dir, timeoutMs: _ms, timeout_s, ...args } = exec.arguments
+function prepareShellArgs(exec, config) {
+  if (exec.name !== shellName || !exec.arguments || typeof exec.arguments !== 'object' || Array.isArray(exec.arguments)) return
+  const { sandbox_permissions: _mode, justification: _reason, workdir: _dir, timeoutMs: _ms, description: _description, timeout_s, ...args } = exec.arguments
   if (timeout_s !== undefined) {
     const max = maxTimeoutSeconds(config)
     if (!Number.isInteger(timeout_s) || timeout_s < 1 || timeout_s > max) {
@@ -59,52 +63,11 @@ function preparePwshArgs(exec, config) {
     }
     args.timeoutMs = Math.round(timeout_s * 1000)
   }
-  // The host's native tool still validates this private display field. It is absent from the request schema and journaled model arguments.
-  exec.arguments = Object.freeze({ ...args, description: 'PowerShell' })
-}
-
-const bashDescription = `Run Bash in a fresh foreground process with closed stdin. Returns stdout/stderr and a file path for spilled output. Verify absolute targets before moving or deleting. Do not bypass sandbox denials.`
-
-function describeBash(schema, config) {
-  const max = config.maxTimeoutMs.get()
-  const descriptions = {
-    description: 'Brief action for the UI (5–10 words).',
-    command: 'Bash code to execute.',
-    timeoutMs: `Deadline in milliseconds. Defaults to ${Math.min(config.timeoutMs.get(), max)}; capped at ${max}. Kills the command on expiry.`,
-    workdir: 'Use instead of cd. Defaults to the session directory; relative paths resolve there.',
-  }
-  const { parameters } = schema
-  const properties = Object.fromEntries(Object.entries(parameters.properties)
-    .filter(([name]) => BASH_FIELDS.has(name))
-    .map(([name, parameter]) => [name, { ...parameter, description: descriptions[name] }]))
-  const required = parameters.required?.filter(name => BASH_FIELDS.has(name))
-  return { ...schema, description: bashDescription, parameters: { ...parameters, properties, ...(required && { required }) } }
+  exec.arguments = Object.freeze({ ...args, description: windows ? 'PowerShell' : 'Bash' })
 }
 
 function describeTool(tool, config) {
-  if (tool.name === shellName) return windows ? describePwsh(tool, config) : describeBash(tool, config)
-  if (tool.name !== ASK) return tool
-  return {
-    ...tool,
-    description: 'Ask for input or a decision. A skip is not consent; do not ask again.',
-    parameters: {
-      type: 'object', required: ['questions'], additionalProperties: false,
-      properties: { questions: {
-        type: 'array', items: {
-          type: 'object', required: ['id', 'question'], additionalProperties: false,
-          properties: {
-            id: { type: 'string', description: 'Unique within this call.' },
-            question: { type: 'string' },
-            options: { type: 'array', items: {
-              type: 'object', required: ['label'], additionalProperties: false,
-              properties: { label: { type: 'string' } },
-            } },
-            multi_select: { type: 'boolean' },
-          },
-        },
-      } },
-    },
-  }
+  return tool.name === shellName ? describeShell(tool, config) : tool
 }
 
 function installTools(ctx, config) {
@@ -139,17 +102,6 @@ function installTools(ctx, config) {
 // Also remove escape introducers left behind when a preview cuts through an ANSI sequence.
 const plain = text => stripVTControlCharacters(text).replace(/[\x1b\x90\x98\x9b-\x9f]/g, '')
 
-function hasEscalationArgs(exec) {
-  return exec.name === shellName && exec.arguments !== null && typeof exec.arguments === 'object'
-    && (Object.hasOwn(exec.arguments, 'sandbox_permissions') || Object.hasOwn(exec.arguments, 'justification'))
-}
-
-function stripEscalation(exec) {
-  if (!hasEscalationArgs(exec)) return
-  const { sandbox_permissions: _mode, justification: _reason, ...args } = exec.arguments
-  exec.arguments = Object.freeze(args)
-}
-
 export async function preview(output) {
   if (!output.truncated || !output.spillPath) return { ...output, text: plain(output.text) }
   const file = await open(output.spillPath, 'r')
@@ -166,14 +118,15 @@ export async function preview(output) {
   } finally { await file.close() }
 }
 
-function retained(message, legacy = false) {
+function retained(message) {
   if (!message || message.role === 'system' || nativeContext(message) || message.source.kind === MARKER) return message
-  if (!legacy && human(message)) return message
-  if (!human(message) && message.role !== 'assistant') return null
-  const content = message.content.filter(block => block.type === 'text' ||
-    (legacy ? human(message) && block.type === 'file' : block.type === 'file' || block.type === 'image'))
-  if (!content.length) return null
-  if (content.length === message.content.length && message.source.replayState === undefined) return message
+  const user = human(message)
+  if (!user && message.role !== 'assistant') return null
+  const content = message.content.filter(block => block.type === 'text' || (user && block.type === 'file'))
+  if (!content.length) {
+    if (!user) return null
+    content.push(Object.freeze({ type: 'text', text: '[Earlier user image archived]' }))
+  } else if (content.length === message.content.length && message.source.replayState === undefined) return message
   const { replayState: _replay, ...source } = message.source
   return Object.freeze({ ...message, source: Object.freeze(source), content: Object.freeze(content) })
 }
@@ -182,19 +135,18 @@ const original = event => event.data.message ?? event.data
 export const projection = {
   type: RECORD,
   project(event, { nodes, events, baseSeq, messages }) {
-    const { through, refresh } = event.data
+    const { through, noticeSeq, refresh } = event.data
     if (!Number.isSafeInteger(through) || through < 0 || through >= event.seq) throw new Error('Invalid raw-mode archive boundary')
     const edits = new Map()
     for (const seq of nodes) {
       const raw = original(events[seq - baseSeq])
       const message = messages.has(seq) ? messages.get(seq) : raw
-      // Injections can occur inside the two recent steps kept under pressure.
-      // Older records without refresh must replay their original projection.
-      if (refresh && ((instructions(message) && seq < refresh.instructionsBefore) ||
-                      (runtime(message) && seq < refresh.runtimeBefore))) {
+      // Notices and instructions can be newer than the retained tool boundary.
+      if ((message?.source.kind === MARKER && seq < noticeSeq) ||
+          (instructions(message) && seq < refresh?.instructionsBefore)) {
         edits.set(seq, null)
       } else if (seq <= through) {
-        const text = refresh && human(raw) ? raw : retained(message, !refresh)
+        const text = retained(message)
         if (text !== message) edits.set(seq, text)
       }
     }
@@ -202,7 +154,8 @@ export const projection = {
   },
 }
 
-function keepAfter(session, nodes) {
+function keepAfter(session, nodes, maxSteps) {
+  if (maxSteps === 0) return session.seq
   const results = new Set()
   let first = session.seq, steps = 0
   for (const [seq, message] of nodes.toReversed()) {
@@ -212,20 +165,53 @@ function keepAfter(session, nodes) {
     const calls = message.content.filter(block => block.type === 'tool-call')
     if (calls.length && calls.every(call => results.has(call.id))) {
       first = seq
-      if (++steps === 2) break
+      if (++steps === maxSteps) break
     }
     results.clear()
   }
   return first
 }
 
-function projectedTokens(ctx, messages, provider, model, header, anchor) {
+function imagePressure(messages) {
+  let count = 0, bytes = 0
+  for (const message of messages) {
+    for (const block of message.content) {
+      if (block.type !== 'image' || block.offloaded) continue
+      bytes += block.attachment.bytes
+      if (++count > 20 || bytes > 16 * 1024 * 1024) return true
+    }
+  }
+  return false
+}
+
+function projectedTokens(ctx, session, nodes, pending, provider, model, header, sameModel) {
+  // A projection invalidates usage from requests made against the previous history.
+  let anchorSeq = -1, anchorInput
+  if (sameModel) {
+    for (let seq = session.seq - 1; seq >= 0; seq--) {
+      const event = session.eventAt(seq)
+      if (event.type === RECORD || event.type === 'request/header') break
+      if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') continue
+      const usage = event.data.usage ?? lastAssistantStreamChunk(event.data.stream ?? [], 'usage')?.usage
+      if (!usage) continue
+      const { inputTokens, cacheReadTokens = 0, cacheWriteTokens = 0 } = usage
+      if (![inputTokens, cacheReadTokens, cacheWriteTokens].every(n => Number.isFinite(n) && n >= 0)) continue
+      anchorSeq = seq
+      anchorInput = inputTokens + cacheReadTokens + cacheWriteTokens
+      break
+    }
+  }
+  const messages = []
+  for (const [seq, message] of nodes) {
+    if (message && seq >= anchorSeq) messages.push(message)
+  }
+  messages.push(...pending)
   const pricing = ctx.llm.imageRequestPricing(provider, model)
   const images = pricing ? messages.flatMap(message => message.content.filter(block => block.type === 'image')) : []
   const prices = images.length ? pricing.priceImages(images) : []
   if (prices.length !== images.length) throw new Error('Raw Mode image pricing count mismatch')
   let visual = 0, index = 0
-  let total = estimateToolsTokens(header)
+  let total = anchorInput ?? estimateToolsTokens(header)
   for (const message of messages) {
     const content = message.content.map(block => {
       if (block.type === 'file') return { type: 'text', text: ctx.llm.fileRequestText(block.attachment) }
@@ -235,12 +221,6 @@ function projectedTokens(ctx, messages, provider, model, header, anchor) {
       return { type: 'text', text: price.text }
     })
     total += ctx.tokenMeter.estimateMessage({ ...message, content })
-    // Correct only the latest successful prefix. Later tool results and pending input still add to it.
-    if (message === anchor?.message && anchor.usage) {
-      const usage = anchor.usage
-      const used = usage.totalTokens ?? (usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0) + usage.outputTokens)
-      total = Math.max(total, used - visual)
-    }
   }
   return total + visual
 }
@@ -250,11 +230,6 @@ function projectedTokens(ctx, messages, provider, model, header, anchor) {
 async function refreshContext(ctx, agent, nodes, pending, signal) {
   const { session } = agent
   const refresh = {}
-  // DSH refreshes runtime sections on every attempt, including overflow retries.
-  // It only emits a message when the snapshot differs from the latest one.
-  const latest = nodes.findLast(([, message]) => runtime(message))
-  if (latest) refresh.runtimeBefore = pending.some(runtime) ? session.seq : latest[0]
-
   // A remote execution host must use DSH's own remote discovery, never local paths.
   if (ctx.workingDirectory.host?.(session)) return refresh
   const cwd = await ctx.workingDirectory.ensure(agent, signal)
@@ -280,73 +255,71 @@ async function refreshContext(ctx, agent, nodes, pending, signal) {
   return refresh
 }
 
-export async function fold(ctx, { agent, signal, modelSelection }, pending, overflow = false) {
+export async function fold(ctx, { agent, signal, modelSelection }, pending, overflow = 0) {
   const { session } = agent
   const nodes = session.surface.nodes.map(seq => [seq, session.deriveEventMessage(session.eventAt(seq))])
   const newInput = pending.some(human)
   if (!newInput && !overflow) {
-    const { provider, model } = modelSelection
-    const prior = session.requestContext()
-    const header = session.requestHeader()
-    const sameModel = prior?.provider === provider && prior.model === model
-    const info = sameModel && prior.contextWindow ? undefined : await ctx.llm.resolveModelInfo(provider, model, signal)
-    const window = (sameModel ? prior.contextWindow : undefined) ?? info?.context?.contextWindow
-    if (!window) return false
-    const reserve = (sameModel ? header?.config.maxTokens : undefined) ?? info?.defaultMaxTokens ?? 0
     const messages = [...nodes.map(([, message]) => message).filter(Boolean), ...pending]
-    // Provider usage anchors the last successful prefix; pending input remains locally estimated.
-    const last = sameModel && nodes.findLast(([, message]) => message?.role === 'assistant')
-    const anchor = last ? session.eventAt(last[0]).data : undefined
-    if (projectedTokens(ctx, messages, provider, model, header, anchor) + reserve < window * 0.75) return false
+    if (!imagePressure(messages)) {
+      const { provider, model } = modelSelection
+      const prior = session.requestContext()
+      const header = session.requestHeader()
+      const sameModel = prior?.provider === provider && prior.model === model
+      const info = sameModel && prior.contextWindow && header?.config.maxTokens != null
+        ? undefined : await ctx.llm.resolveModelInfo(provider, model, signal)
+      const window = (sameModel ? prior.contextWindow : undefined) ?? info?.context?.contextWindow
+      if (!window) return false
+      const rawReserve = (sameModel ? header?.config.maxTokens : undefined) ?? info?.defaultMaxTokens ?? 0
+      const reserve = Math.min(rawReserve, 16384)
+      const estimatedInput = projectedTokens(ctx, session, nodes, pending, provider, model, header, sameModel)
+      if (estimatedInput < (window - reserve) * 0.85) return false
+    }
   }
-  const through = (newInput ? session.seq : keepAfter(session, nodes)) - 1
-  const shouldFold = nodes.some(([seq, message]) => seq <= through && retained(message) !== message)
+  const maxSteps = newInput || overflow >= 2 ? 0 : overflow ? 1 : 4
+  let through = keepAfter(session, nodes, maxSteps) - 1
+  const canFold = ([seq, message]) => seq <= through && retained(message) !== message
+  let shouldFold = nodes.some(canFold)
+  if (overflow && !shouldFold && maxSteps > 0) {
+    through = keepAfter(session, nodes, 0) - 1
+    shouldFold = nodes.some(canFold)
+  }
   const followup = newInput && nodes.some(([seq]) => human(original(session.eventAt(seq))))
   if (!shouldFold && !followup) return false
-  const path = shouldFold ? await archive(session, through) : undefined
+  const path = shouldFold ? await archive(session, through, ctx.attachments, sessionSpills.get(session)) : undefined
   signal.throwIfAborted()
-  const notice = `[Earlier tool calls and outputs archived to: ${path}]`
-  if (path && !nodes.some(([, message]) => message?.source.kind === MARKER && message.content[0]?.text === notice)) {
+  const noticeSeq = path ? session.seq : null
+  if (path) {
     session.append('user/message', createUserMessage({
-      source: { kind: MARKER }, content: [{ type: 'text', text: notice }],
+      source: { kind: MARKER }, content: [{ type: 'text', text: `[Earlier tool calls and outputs archived to: ${path}]` }],
     }), { surfaceOp: 'append' })
   }
   const refresh = await refreshContext(ctx, agent, nodes, pending, signal)
   // A projection increments surface.contentGeneration. DSH therefore rebuilds
   // request/header (including the active schemas) even when retries skip pre-step.
-  appendPluginRecord(session, RECORD, { through, refresh })
+  appendPluginRecord(session, RECORD, { through, noticeSeq, refresh })
   return true
 }
 
-// Desktop can outlive PATH changes (e.g. a WinGet install). Only extend this
-// child process, and only with the directory containing the missing program.
-const findRipgrep = String.raw`if ($null -eq $ExecutionContext.InvokeCommand.GetCommand('rg', 'Application')) {
+// Refresh only the child process, preserving host and virtual environment precedence.
+const syncPath = String.raw`try {
   & {
-    foreach ($scope in 'Machine', 'User') {
-      try { $pathEntries = [Environment]::GetEnvironmentVariable('Path', $scope) } catch { continue }
-      foreach ($entry in ($pathEntries -split ';')) {
-        if (!$entry) { continue }
-        $dir = [Environment]::ExpandEnvironmentVariables($entry.Trim().Trim('"'))
-        if ($dir -match '^[A-Za-z]:[\\/]' -and [IO.File]::Exists("$dir\rg.exe")) {
-          $env:Path += ";$dir"
-          return
-        }
-      }
-    }
-    # DSH Desktop ships a platform-specific binary outside Electron's virtual filesystem.
-    if ($env:DSH_INSTALL_DIR -match '^[A-Za-z]:[\\/].*\\app\.asar\\dsh\\node_modules\\@deepseek-ai\\dsh$') {
-      $modules = $env:DSH_INSTALL_DIR -replace '\\app\.asar\\dsh\\node_modules\\@deepseek-ai\\dsh$', '\app.asar.unpacked\dsh\node_modules'
-      $arch = [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString().ToLowerInvariant()
-      $dir = "$modules\@vscode\ripgrep-win32-$arch\bin"
-      if ([IO.File]::Exists("$dir\rg.exe")) { $env:Path += ";$dir" }
-    }
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $raw = @($env:Path) + ('Machine','User' | ForEach-Object { try { [Environment]::GetEnvironmentVariable('Path', $_) } catch {} })
+    $env:Path = ($raw -join ';' -split ';' | ForEach-Object {
+      $d = [Environment]::ExpandEnvironmentVariables($_.Trim().Trim('"'))
+      if ($d -and $seen.Add($d.TrimEnd('\','/'))) { $d }
+    }) -join ';'
   }
-}`
+} catch {}`
 
 class WindowsShell extends SandboxPwshExecutor {
   argv(spec) {
     const argv = super.argv(spec)
-    const start = argv.at(-1).slice(0, -spec.command.length)
+    const last = argv.at(-1)
+    const hasSuffix = spec.command.length === 0 || last.endsWith(spec.command)
+    const start = hasSuffix ? last.slice(0, last.length - spec.command.length) : ''
+    const command = hasSuffix ? spec.command : last
     if (!argv.slice(1, -2).some(arg => arg.toLowerCase() === '-noprofile')) argv.splice(1, 0, '-NoProfile')
     // Start-Process otherwise asks Windows for a fresh console, even from a hidden shell.
     // An explicit WindowStyle takes precedence. PowerShell excludes NoNewWindow from the Verb parameter set.
@@ -354,7 +327,7 @@ class WindowsShell extends SandboxPwshExecutor {
       param($binding)
       if ('WindowStyle' -notin $binding.BoundParameters) { $true }
     }`
-    argv[argv.length - 1] = `if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') { ${start}$PSStyle.OutputRendering = 'PlainText'; ${findRipgrep} }; ${quietChildren}; ${spec.command}`
+    argv[argv.length - 1] = `if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') { ${start}$PSStyle.OutputRendering = 'PlainText'; ${syncPath} }; ${quietChildren}; ${command}`
     return argv
   }
 }
@@ -362,7 +335,7 @@ class WindowsShell extends SandboxPwshExecutor {
 const SandboxExecutor = windows ? WindowsShell : SandboxBashExecutor
 
 export default class RawMode extends SandboxExecutor {
-  static inject = [...SandboxExecutor.inject, 'sessions', 'tools', 'llm', 'tokenMeter', 'workingDirectory', 'fs']
+  static inject = [...SandboxExecutor.inject, 'sessions', 'tools', 'llm', 'tokenMeter', 'workingDirectory', 'fs', 'attachments', 'systemPrompt']
   #stop = new AbortController()
   #running = new Set()
 
@@ -373,8 +346,14 @@ export default class RawMode extends SandboxExecutor {
     ctx.sessions.registerMessageProjection(projection)
     ctx.effect(() => async () => { this.#stop.abort(); await Promise.allSettled(this.#running) })
     installTools(ctx, config)
-    // Let DSH load instructions and project runtime context. Drop unrelated injected messages.
+    // DSH refreshes the required directory even after pre-step. Shadow only its
+    // presentation within this preset; directory resolution remains native.
+    ctx.systemPrompt.context({
+      name: 'working-directory:current', order: ctx.systemPrompt.getContextOrder('WORKING_DIRECTORY'), text: '',
+    })
+    // Let DSH load instructions. Drop unrelated injected messages.
     ctx.on('agent/pre-step', async (payload, next) => {
+      retries.delete(payload.agent)
       const decision = await next()
       if (decision.kind !== 'enter') return decision
       const messages = decision.messages.filter(admitted)
@@ -386,37 +365,40 @@ export default class RawMode extends SandboxExecutor {
         messages: remote ? messages : messages.filter(message => !instructions(message)),
       }
     }, { prepend: true })
-    ctx.on('tools/pre-execute', (exec, next) => {
-      if (windows) return preparePwshArgs(exec, config) ?? next()
-      stripEscalation(exec)
-      return next()
-    }, { prepend: true })
-    // Guards run after pre-execute, so another listener cannot reintroduce an escalation.
-    ctx.tools.guard(exec => hasEscalationArgs(exec) ? 'Raw Mode uses the standing sandbox policy' : undefined)
+    ctx.on('tools/pre-execute', (exec, next) => prepareShellArgs(exec, config) ?? next(), { prepend: true })
+    ctx.on('tools/execute', (exec, next) => exec.name === shellName ? activeCall.run(exec, next) : next())
     // Returning the native value explicitly also makes outer save-token middleware skip rewriting it.
     ctx.on('tools/post-execute', async (exec, result) => {
-      if (result.isError) return { kind: 'block', feedback: result.content, info: result.error?.info, additionalContexts: result.additionalContexts }
-      if (exec.name === shellName && result.value.sandbox?.denied) {
-        const content = result.content.map(block => block.type === 'text'
-          ? { ...block, text: block.text.replace(escalationHint, '') } : block)
-        return { kind: 'accept', content }
+      const spills = pendingSpills.get(exec)
+      if (spills) {
+        pendingSpills.delete(exec)
+        const { session } = exec.agent
+        if (!sessionSpills.has(session)) sessionSpills.set(session, new Map())
+        sessionSpills.get(session).set(exec.callId, spills)
       }
+      if (result.isError) return { kind: 'block', feedback: result.content, info: result.error?.info, additionalContexts: result.additionalContexts }
       return { kind: 'accept', value: result.value }
     }, { prepend: true })
     ctx.on('agent/request-error', async (payload, next) => {
-      if (payload.failure.code === 'IMAGE_OFFLOAD_REQUIRED') return
-      if (payload.failure.code !== 'CONTEXT_WINDOW_EXCEEDED') return next()
-      // Retries skip pre-step. Never let an always-retry policy resend the unchanged request.
-      if (await fold(ctx, payload, [], true)) return { kind: 'retry' }
+      const { agent, failure } = payload
+      if (failure.code !== 'IMAGE_OFFLOAD_REQUIRED' && failure.code !== 'CONTEXT_WINDOW_EXCEEDED') return next()
+      const attempt = (retries.get(agent) ?? 0) + 1
+      if (attempt > 2 || !await fold(ctx, payload, [], attempt)) return next()
+      retries.set(agent, attempt)
+      return { kind: 'retry' }
     }, { prepend: true })
   }
 
   async execute(spec) {
     const signal = AbortSignal.any(spec.signal ? [spec.signal, this.#stop.signal] : [this.#stop.signal])
     const started = super.execute({ ...spec, signal })
-    const done = started.then(execution => execution.result()).then(async result => ({
-      ...result, stdout: await preview(result.stdout), stderr: await preview(result.stderr),
-    }))
+    const exec = activeCall.getStore()
+    const done = started.then(execution => execution.result()).then(async result => {
+      const stdoutSpillPath = result.stdout.spillPath
+      const stderrSpillPath = result.stderr.spillPath
+      if (exec && (stdoutSpillPath || stderrSpillPath)) pendingSpills.set(exec, { stdoutSpillPath, stderrSpillPath })
+      return { ...result, stdout: await preview(result.stdout), stderr: await preview(result.stderr) }
+    })
     this.#running.add(done)
     const clear = () => this.#running.delete(done)
     done.then(clear, clear)

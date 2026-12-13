@@ -1,7 +1,7 @@
 {
   "name": "dsh-raw-mode",
-  "version": "0.4.2",
-  "description": "A DeepSeek Harness preset with native shell, image and user question tools and temporary session archives",
+  "version": "0.4.3",
+  "description": "A minimal DeepSeek Harness preset with native shell and image reading and private session archives",
   "type": "module",
   "main": "./index.js",
   "exports": {
@@ -69,6 +69,7 @@
     "@deepseek-ai/dsh-agent-preset-registry": "0.2.2-rc.5",
     "@deepseek-ai/dsh-app-boot": "0.2.2-rc.5",
     "@deepseek-ai/dsh-attachment-local": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-compaction-basic": "0.2.2-rc.5",
     "@deepseek-ai/dsh-llm-pi-ai": "0.2.2-rc.5",
     "@deepseek-ai/dsh-persona": "0.2.2-rc.5",
     "@deepseek-ai/dsh-sandbox-local": "0.2.2-rc.5",
@@ -76,13 +77,11 @@
     "@deepseek-ai/dsh-shell-env": "0.2.2-rc.5",
     "@deepseek-ai/dsh-subprocess-local": "0.2.2-rc.5",
     "@deepseek-ai/dsh-token-meter": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-tool-ask-user": "0.2.2-rc.5",
     "@deepseek-ai/dsh-tool-bash": "0.2.2-rc.5",
     "@deepseek-ai/dsh-tool-executor-native": "0.2.2-rc.5",
     "@deepseek-ai/dsh-tool-fs": "0.2.2-rc.5",
     "@deepseek-ai/dsh-tool-pwsh": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-user-questions": "0.2.2-rc.5"
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-session-store": {

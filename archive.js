@@ -1,14 +1,12 @@
 import { createHash } from 'node:crypto'
-import { constants } from 'node:fs'
-import { lstat, mkdir, open } from 'node:fs/promises'
+import { lstat, mkdir, readFile, appendFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { stripVTControlCharacters } from 'node:util'
 
 const cursors = new WeakMap()
-const SCAN_BYTES = 16 * 1024
-// A complete footer fits in the overlap even when it straddles two reads.
-const FOOTER_OVERLAP = 64
-const END_RECORD = /\n<<<END:(\d{1,16})>>>\n/g
+const plain = text => stripVTControlCharacters(text).replace(/[\x1b\x90\x98\x9b-\x9f]/g, '')
+const imageExtension = type => ({ 'image/jpeg': '.jpg', 'image/png': '.png', 'image/gif': '.gif', 'image/webp': '.webp' })[type] ?? '.img'
 
 function renderArgs(raw) {
   let args
@@ -19,93 +17,101 @@ function renderArgs(raw) {
     : `${JSON.stringify(name)}: ${JSON.stringify(value)}`).join('\n')
 }
 
-function renderBlock(block) {
-  if (block.type === 'text') return block.text
-  if (block.type === 'tool-call') return `Tool: ${block.name}\nCall ID: ${block.id}\n${renderArgs(block.arguments)}`
-  return `[${block.type}] ${JSON.stringify(block)}`
+async function privateDirectory(path) {
+  await mkdir(path, { recursive: true, mode: 0o700 })
+  const stat = await lstat(path)
+  const uid = process.getuid?.()
+  if (!stat.isDirectory() || (uid !== undefined && (stat.uid !== uid || (stat.mode & 0o077)))) {
+    throw new Error('Raw Mode needs a private temporary directory: ' + path)
+  }
 }
 
-function renderRecord(event) {
-  const { seq, type, time, data } = event
-  const lines = [`Time: ${time}`]
+async function checkFile(path) {
+  const stat = await lstat(path).catch(error => {
+    if (error.code !== 'ENOENT') throw error
+  })
+  if (stat && !stat.isFile()) throw new Error('Invalid archive file: ' + path)
+  return Boolean(stat)
+}
+
+async function saveImage(attachments, ref, filesDir) {
+  const { data } = await attachments.readImage(ref)
+  const digest = createHash('sha256').update(data).digest('hex')
+  const path = join(filesDir, digest + imageExtension(ref.mediaType))
+  await privateDirectory(filesDir)
+  if (!await checkFile(path)) await writeFile(path, data, { flag: 'wx', mode: 0o600 })
+  return `[image] ${path} (${ref.mediaType}, ${ref.width}x${ref.height})`
+}
+
+// Expand each native stream independently, keeping the other stream and exit markers.
+async function expandOutput(text, spill) {
+  if (!spill) return text
+  for (const stream of ['stderr', 'stdout']) {
+    const path = spill[`${stream}SpillPath`]
+    if (!path) continue
+    const notice = `\n[output truncated; full output: ${path}]`
+    const end = text.lastIndexOf(notice)
+    if (end < 0) continue
+    const marker = '[stderr]\n'
+    const start = stream === 'stdout' ? 0 : text.lastIndexOf(marker, end) + marker.length
+    try {
+      const full = plain(await readFile(path, 'utf8'))
+      text = text.slice(0, start) + full + text.slice(end + notice.length)
+    } catch { /* Expired spill: keep the journaled preview. */ }
+  }
+  return text
+}
+
+async function renderRecord({ seq, type, time, data }, attachments, spills, filesDir) {
+  const lines = []
   if (type === 'tool/call') {
     lines.push(`Tool: ${data.name}`, `Call ID: ${data.callId}`, renderArgs(data.arguments))
-  } else if (type === 'tool/result') {
-    const { message, error, meta } = data
-    lines.push(`Call ID: ${message.toolCallId}`, `Error: ${message.isError ? 'yes' : 'no'}`)
-    if (error) lines.push(JSON.stringify(error))
-    if (meta !== undefined) lines.push(`Presentation: ${JSON.stringify(meta)}`)
-    lines.push(...message.content.map(renderBlock))
-  } else if (type === 'user/message' || type === 'assistant/message') {
+  } else {
     const message = data.message ?? data
-    const attachments = message.content.filter(block => block.type === 'image' || block.type === 'tool-call')
-    if (!attachments.length) return
-    lines.push(`Message ID: ${message.id}`, ...attachments.map(renderBlock))
-  } else return
-
-  // Quote reserved prefixes so literal tool output cannot forge a record boundary.
-  const body = lines.join('\n').replace(/^\\*<<<(?:SEQ|END):/gm, '\\$&')
-  return Buffer.from(`<<<SEQ:${seq} ${type}>>>\n${body}\n<<<END:${seq}>>>\n`)
-}
-
-async function recoverArchive(file) {
-  const { size } = await file.stat()
-  let overlap = Buffer.alloc(0)
-  for (let end = size; end > 0;) {
-    const start = Math.max(0, end - SCAN_BYTES)
-    const chunk = Buffer.alloc(end - start)
-    const { bytesRead } = await file.read(chunk, 0, chunk.length, start)
-    if (bytesRead !== chunk.length) throw new Error('Raw Mode archive changed during recovery')
-    const sample = Buffer.concat([chunk, overlap])
-    // latin1 gives one character per byte, including when a UTF-8 character straddles reads.
-    let latest
-    for (const match of sample.toString('latin1').matchAll(END_RECORD)) latest = match
-    if (latest) {
-      const position = start + latest.index + latest[0].length
-      if (position < size) await file.truncate(position)
-      return { last: Number(latest[1]), position }
+    let blocks, spill
+    if (type === 'tool/result') {
+      lines.push(`Call ID: ${message.toolCallId}`, `Error: ${message.isError ? 'yes' : 'no'}`)
+      if (data.error) lines.push(JSON.stringify(data.error))
+      if (data.meta !== undefined) lines.push(`Presentation: ${JSON.stringify(data.meta)}`)
+      blocks = message.content
+      spill = spills?.get(message.toolCallId)
+    } else if (type === 'user/message' || type === 'assistant/message') {
+      blocks = message.content.filter(block => block.type === 'image' || block.type === 'tool-call')
+      if (!blocks.length) return
+      lines.push(`Message ID: ${message.id}`)
+    } else return
+    for (const block of blocks) {
+      if (block.type === 'image') lines.push(await saveImage(attachments, block.attachment, filesDir))
+      else if (block.type === 'text') lines.push(await expandOutput(block.text, spill))
+      else if (block.type === 'tool-call') lines.push(`Tool: ${block.name}`, `Call ID: ${block.id}`, renderArgs(block.arguments))
+      else lines.push(`[${block.type}] ${JSON.stringify(block)}`)
     }
-    overlap = sample.subarray(0, FOOTER_OVERLAP)
-    end = start
   }
-  if (size) await file.truncate(0)
-  return { last: -1, position: 0 }
+  return `=== [seq ${seq} | ${type} | ${time}] ===\n${lines.join('\n')}\n\n`
 }
 
-export async function archive(session, through) {
-  // TEMP may be shared across users on Unix. Never follow a pre-existing directory link.
+export async function archive(session, through, attachments, spills) {
   const uid = process.getuid?.()
-  const dir = join(tmpdir(), uid === undefined ? 'dsh-raw-mode-archives' : 'dsh-raw-mode-archives-' + uid)
-  const path = join(dir, `${createHash('sha256').update(session.id).digest('hex')}.log`)
-  const cached = cursors.get(session)
-  const entries = []
-  for (let seq = (cached?.last ?? -1) + 1; seq <= through; seq++) {
-    const record = renderRecord(session.eventAt(seq))
-    if (record) entries.push({ seq, record })
+  const dir = join(tmpdir(), uid === undefined ? 'dsh-raw-mode-archives' : `dsh-raw-mode-archives-${uid}`)
+  const hash = createHash('sha256').update(session.id).digest('hex')
+  const path = join(dir, `${hash}.log`)
+  const filesDir = join(dir, `${hash}-files`)
+  let last = cursors.get(session)
+  if (last === undefined) {
+    last = session.snapshotEvents().findLast(event => event.type === 'plugin:raw-mode/archive')?.data.through ?? -1
   }
-  if (!entries.length) return cached?.path
-  await mkdir(dir, { recursive: true, mode: 0o700 })
-  const directory = await lstat(dir)
-  if (!directory.isDirectory() || (uid !== undefined && (directory.uid !== uid || (directory.mode & 0o077)))) {
-    throw new Error('Raw Mode needs a private temporary directory: ' + dir)
-  }
-  // Windows append-only descriptors cannot truncate a torn write. The session driver is the only writer.
-  const file = await open(path, constants.O_RDWR | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600)
-  try {
-    cursors.delete(session)
-    const recovered = cached ?? await recoverArchive(file)
-    let { position } = recovered
-    for (const { seq, record } of entries) {
-      if (seq <= recovered.last) continue
-      for (let offset = 0; offset < record.length;) {
-        const { bytesWritten } = await file.write(record, offset, record.length - offset, position)
-        if (bytesWritten === 0) throw new Error('Could not append to the Raw Mode archive')
-        offset += bytesWritten
-        position += bytesWritten
-      }
+  await privateDirectory(dir)
+  await checkFile(path)
+  let written = false
+  for (let seq = last + 1; seq <= through; seq++) {
+    const event = session.eventAt(seq)
+    const record = await renderRecord(event, attachments, spills, filesDir)
+    if (record) {
+      await appendFile(path, record, { mode: 0o600 })
+      written = true
+      if (event.type === 'tool/result') spills?.delete(event.data.message.toolCallId)
     }
-    if (position !== recovered.position) await file.sync()
-    cursors.set(session, { path, last: Math.max(recovered.last, through), position })
-    return path
-  } finally { await file.close() }
+    cursors.set(session, seq)
+  }
+  return written ? path : undefined
 }

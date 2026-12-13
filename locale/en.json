@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Raw mode",
-    "description": "Native shell (PowerShell on Windows, Bash on macOS and Linux), image reading and user questions. Archives tool history per session in the system temporary directory."
+    "description": "Native PowerShell or Bash and image reading with private plain-text session archives."
   }
 }

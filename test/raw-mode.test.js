@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { appendFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -19,7 +19,7 @@ import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import * as piAi from '@deepseek-ai/dsh-llm-pi-ai'
 import Sandbox from '@deepseek-ai/dsh-sandbox-local'
 import SandboxPolicy, { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
-import UserQuestions from '@deepseek-ai/dsh-user-questions'
+
 import { ShellEnvRegistry } from '@deepseek-ai/dsh-shell-env'
 import Subprocess from '@deepseek-ai/dsh-subprocess-local'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
@@ -37,13 +37,13 @@ const allText = messages => blocks(messages).filter(block => block.type === 'tex
 const user = (value, extra = []) => createUserMessage({ content: [text(value), ...extra], source: { kind: 'user' } })
 const delta = (value, index = 0) => ({ type: 'text-delta', index, text: value })
 const call = (id, name, args, index = 1) => ({ type: 'block-end', index, block: { type: 'tool-call', id, name, arguments: JSON.stringify(args) } })
-const shellFields = windows ? ['command', 'timeout_s'] : ['command', 'description', 'timeoutMs', 'workdir']
-const shellArgs = command => windows ? { command } : { description: 'Run isolated test fixture', command }
+const shellFields = ['command', 'timeout_s']
+const shellArgs = command => ({ command })
 const shell = (id, command, args) => call(id, shellName, { ...shellArgs(command), ...args })
 const consoleProbe = `Add-Type -Name ConsoleProbe -Namespace RawMode -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow();'`
 const encodePwsh = script => Buffer.from(script, 'utf16le').toString('base64')
 
-async function fixture(t, steps, window = 100_000, endpoint, api = 'openai-completions') {
+async function fixture(t, steps, window = 100_000, endpoint, api = 'openai-completions', maxTokens) {
   const ctx = new Context({ baseUrl })
   const dir = await mkdtemp(join(await realpath(tmpdir()), 'dsh-raw-test-'))
   const environment = { DSH_PROFILE_DIR: process.env.DSH_PROFILE_DIR, DSH_HOME: process.env.DSH_HOME, DSH_AGENTS_HOME: process.env.DSH_AGENTS_HOME }
@@ -56,6 +56,7 @@ async function fixture(t, steps, window = 100_000, endpoint, api = 'openai-compl
         else process.env[key] = value
       }
       await rm(archivePath(dir), { force: true })
+      await rm(archivePath(dir).replace(/\.log$/, '-files'), { recursive: true, force: true })
       await rm(dir, { recursive: true, force: true })
     }
   })
@@ -68,7 +69,7 @@ async function fixture(t, steps, window = 100_000, endpoint, api = 'openai-compl
   await ctx.plugin(SandboxPolicy, { mode: 'danger-full-access' })
   await ctx.plugin(ShellEnvRegistry, { dshHome: dir })
   await ctx.plugin(TokenMeter)
-  await ctx.plugin(UserQuestions)
+
   await ctx.plugin(AgentPresets, { default: 'raw-mode' })
   await ctx.plugin(AgentPreset, row.config)
   const roster = await ctx.agentPresets.list()
@@ -105,7 +106,7 @@ async function fixture(t, steps, window = 100_000, endpoint, api = 'openai-compl
   }())
   await mountAgentLoopTestHarness(ctx)
   const start = seed => ctx.agentLoop.createAgent(ctx, {
-    sessionId: basename(dir), seed, meta: { cwd: dir }, agentOptions: { provider: 'fixture', model: 'fixture' },
+    sessionId: basename(dir), seed, meta: { cwd: dir }, agentOptions: { provider: 'fixture', model: 'fixture', maxTokens },
     async setup(agentCtx) {
       await ctx.agentPresets.mount(agentCtx, 'raw-mode')
       agentCtx.tools.register(defineTool({ name: 'unrelated_scoped', description: 'Must not be used', parameters: {}, output: { schema: { type: 'string' }, render: (_args, value) => [text(value)] }, execute() { unrelated++; return 'unreachable' } }))
@@ -122,10 +123,22 @@ function archivePath(dir) {
 
 async function logged(dir) {
   const archive = await readFile(archivePath(dir), 'utf8')
-  const records = [...archive.matchAll(/^<<<SEQ:(\d+) ([a-z/]+)>>>\n([\s\S]*?)\n<<<END:\1>>>\n/gm)]
+  const records = [...archive.matchAll(/^=== \[seq (\d+) \| ([a-z/]+) \| [^\n]+\] ===\n([\s\S]*?)\n\n(?=^=== \[seq |(?![\s\S]))/gm)]
   assert.equal(records.map(match => match[0]).join(''), archive)
   assert.equal(new Set(records.map(match => match[1])).size, records.length)
   return records.map(([, seq, type, body]) => ({ seq: Number(seq), type, body, callId: body.match(/^Call ID: (.*)$/m)?.[1] }))
+}
+
+function assertShellSchema(schema, name) {
+  assert.equal(schema.description, name === 'pwsh'
+    ? 'Run PowerShell 7 (-NoProfile, closed stdin). Long outputs are previewed and archived.'
+    : 'Run Bash (closed stdin). Long outputs are previewed and archived.')
+  assert.deepEqual(schema.parameters.required, ['command'])
+  assert.deepEqual(schema.parameters.properties, {
+    command: { type: 'string' },
+    timeout_s: { type: 'integer', minimum: 1, maximum: 14400,
+      description: 'Deadline in seconds (1–14400). Pass only to override the default of 120 seconds.' },
+  })
 }
 
 test('bundle selects exactly one matching shell and prompt per host', () => {
@@ -134,12 +147,19 @@ test('bundle selects exactly one matching shell and prompt per host', () => {
   ]) {
     assertBundlePlatform(manifest.dsh.bundle.platforms, platform)
     const plugins = interpolate({ process: { platform } }, row.config.plugins)
-    const { prefix } = plugins.find(p => p.id === 'persona').config
-    assert.ok(prefix.startsWith(`You are running in ${system}.\nAvailable tools: \`${name}\` (supports custom timeout), \`read_image\`, and \`ask_user_question\``))
-    assert.ok(prefix.includes(`read or search the archived log file via \`${name}\`.`))
-    assert.doesNotMatch(prefix, platform === 'win32' ? /bash/i : /pwsh|PowerShell|Windows/)
+    const { prefix, includeRuntimeContext } = plugins.find(p => p.id === 'persona').config
+    assert.equal(includeRuntimeContext, false)
+    assert.equal(prefix, [
+      'You are running in ' + system + '.',
+      'Available tools: `' + name + '` (supports custom timeout) and `read_image`.',
+      'On each new user message, past tool calls and tool outputs are archived to a temporary log file to keep context clean, while all user messages and your text responses remain in history. If you need earlier tool outputs, read or search the archived log file via `' + name + '`.',
+      'Reply without calling a tool when you are done or need user input.',
+      '',
+    ].join('\n'))
+    assert.ok(!plugins.some(p => p.id === 'tool-ask-user'))
     const active = plugins.find(p => p.id === 'raw-shell').config.filter(p => !p.disabled)
     assert.deepEqual(active.map(p => p.name), [manifest.name, `@deepseek-ai/dsh-tool-${name}`])
+    assert.equal(active[0].config.maxOutputBytes, 49152)
     assert.deepEqual(active[1].config, { enableRunInBackground: false, promoteOnTimeout: false })
   }
 })
@@ -151,46 +171,6 @@ test('DSH accepts the minimum, newer previews and stable versions', () => {
   }
 })
 
-test('minimal questions use the native user question service and archive answers', { timeout: 15_000 }, async t => {
-  const questions = [
-    { id: 'target', question: 'Where?', options: [{ label: 'macOS' }, { label: 'Linux' }], multi_select: true },
-    { id: 'name', question: 'Name?' },
-    { id: 'extra', question: 'Anything else?' },
-  ]
-  const answers = [
-    { id: 'target', selected: ['macOS', 'Linux'] },
-    { id: 'name', selected: [], custom: '测试' },
-    { id: 'extra', selected: [] },
-  ]
-  const f = await fixture(t, [
-    () => [call('ask', 'ask_user_question', { questions })], () => [delta('received')], () => [delta('done')],
-  ])
-  const received = []
-  f.ctx.on('user-questions/request', async request => {
-    received.push(request)
-    return { answers }
-  })
-  f.agent.followup(user('ask'))
-  await f.agent.whenIdle()
-  assert.deepEqual(f.errors, [])
-  const schema = f.requests[0].tools.find(tool => tool.name === 'ask_user_question')
-  assert.ok(schema.description.length < 100)
-  assert.deepEqual(Object.keys(schema.parameters.properties), ['questions'])
-  const item = schema.parameters.properties.questions.items
-  assert.deepEqual(item.required, ['id', 'question'])
-  assert.deepEqual(Object.keys(item.properties).sort(), ['id', 'multi_select', 'options', 'question'])
-  assert.deepEqual(Object.keys(item.properties.options.items.properties), ['label'])
-  const result = f.requests[1].messages.find(message => message.role === 'tool')
-  assert.deepEqual(JSON.parse(allText([result])[0]), { answers })
-  assert.equal(received.length, 1)
-  assert.equal(received[0].agent, f.agent)
-  assert.equal(received[0].questions[0].multiSelect, true)
-  f.agent.followup(user('next'))
-  await f.agent.whenIdle()
-  assert.deepEqual(f.errors, [])
-  assert.ok(!f.requests[2].messages.some(message => message.role === 'tool'))
-  assert.ok((await logged(f.dir)).some(event => event.callId === 'ask' && event.body.includes('测试')))
-})
 
 test('stale escalation fields cannot override the standing session policy', { timeout: 15_000 }, async t => {
   const command = windows
@@ -212,7 +192,7 @@ test('stale escalation fields cannot override the standing session policy', { ti
   await assert.rejects(readFile(join(f.dir, 'marker.txt')), { code: 'ENOENT' })
   const outputs = f.requests[2].messages.filter(m => m.role === 'tool').map(m => allText([m]).join(''))
   assert.match(outputs[0], /\[sandbox: file access denied under read-only mode\]/)
-  assert.doesNotMatch(outputs[0], /escalation available|write succeeded/)
+  assert.doesNotMatch(outputs[0], /write succeeded/)
   assert.match(outputs[1], /read works/)
   setSandboxMode(f.agent.session, 'danger-full-access')
   f.agent.followup(user('Write using the new standing policy'))
@@ -229,7 +209,7 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
     : "printf 'a%.0s' {1..9000}; printf '原文\\033[31mANSI\\033[0m'"
   const large = windows ? "[Console]::Write('HEAD' + ('界' * 25000) + 'TAIL')" : "printf HEAD; printf '界%.0s' {1..25000}; printf TAIL"
   const f = await fixture(t, [
-    () => [delta('开始'), shell('one', out, { ...(windows ? { timeout_s: 600 } : { timeoutMs: 600000 }), sandbox_permissions: 'require_escalated', justification: 'no wider' })],
+    () => [delta('开始'), shell('one', out, { timeout_s: 600, sandbox_permissions: 'require_escalated', justification: 'no wider' })],
     () => [delta('中间'), shell('two', large)],
     () => [delta('看图'), call('image', 'read_image', { file_path: 'pixel.png' })],
     () => [delta('完成'), call('blocked', 'unrelated_scoped', {})],
@@ -243,35 +223,19 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   assert.equal(executor.resolve({ command: 'x', timeoutMs: 20_000_000 }).timeoutMs, 14_400_000)
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4z8AAAAMBAQCc479ZAAAAAElFTkSuQmCC', 'base64')
   await writeFile(join(dir, 'pixel.png'), png)
-  const ref = await ctx.attachments.saveImage({ data: png, mediaType: 'image/png', fileName: 'pixel.png' })
-  agent.followup(user('第一条 原样  ', [{ type: 'image', ref }]))
+  const ref = await ctx.attachments.saveImage({ data: png, mediaType: 'image/png', name: 'pixel.png' })
+  agent.followup(user('第一条 原样  ', [{ type: 'image', attachment: ref }]))
   await agent.whenIdle()
   assert.deepEqual(errors, [])
   assert.equal(requests.length, 5)
   const sys = interpolate({ process }, row.config.plugins[0].config).prefix
   for (let i = 0; i < 5; i++) {
     const { messages, tools } = requests[i]
-    assert.deepEqual(tools.map(tool => tool.name).sort(), ['ask_user_question', shellName, 'read_image'])
+    assert.deepEqual(tools.map(tool => tool.name).sort(), [shellName, 'read_image'])
     const schema = tools.find(tool => tool.name === shellName)
-    const native = ctx.tools.get(shellName, agent)
-    assert.deepEqual(Object.keys(schema.parameters.properties).sort(), shellFields)
-    assert.equal(schema.parameters.properties.command.description, windows ? 'PowerShell code to execute.' : 'Bash code to execute.')
-    assert.ok(schema.description.length < 240)
-    if (windows) {
-      assert.deepEqual(schema.parameters.required, ['command'])
-      assert.equal(schema.description, 'Run PowerShell 7 (-NoProfile, closed stdin). Long outputs are previewed and archived.')
-      const { description, ...seconds } = schema.parameters.properties.timeout_s
-      assert.deepEqual(seconds, { type: 'integer', minimum: 1, maximum: 14400 })
-      assert.match(description, /seconds .*14400.*120 seconds/)
-    } else {
-      assert.match(schema.description, /fresh foreground process with closed stdin/)
-      assert.match(schema.parameters.properties.timeoutMs.description, /120000.*14400000/)
-      const withoutProse = schema => ({ ...schema, properties: Object.fromEntries(Object.entries(schema.properties).map(([k, { description, ...constraints }]) => [k, constraints])) })
-      const nativeProperties = Object.fromEntries(Object.entries(native.parameters.properties).filter(([key]) => Object.hasOwn(schema.parameters.properties, key)))
-      assert.deepEqual(withoutProse(schema.parameters), withoutProse({ ...native.parameters, properties: nativeProperties }))
-    }
+    assertShellSchema(schema, shellName)
     assert.deepEqual(messages[0].content, [text(sys)])
-    assert.ok(messages.every(m => ['system-prompt', 'user', 'runtime-context', 'model', 'tool'].includes(m.source.kind)))
+    assert.ok(messages.every(m => ['system-prompt', 'user', 'model', 'tool'].includes(m.source.kind)))
     if (i > 0) assert.deepEqual(messages.slice(0, requests[i - 1].messages.length), requests[i - 1].messages)
   }
   assert.equal(f.unrelated(), 0)
@@ -285,10 +249,10 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   agent.followup(user('第二条'))
   await agent.whenIdle()
   assert.deepEqual(errors, [])
-  assert.deepEqual(allText(requests[5].messages.filter(m => m.source.kind !== 'runtime-context')).filter(s => !s.startsWith('[Earlier')), [sys, '第一条 原样  ', '开始', '中间', '看图', '完成', '最终回复', '第二条'])
+  assert.deepEqual(allText(requests[5].messages).filter(s => !s.startsWith('[Earlier')), [sys, '第一条 原样  ', '开始', '中间', '看图', '完成', '最终回复', '第二条'])
   assert.ok(!blocks(requests[5].messages).some(block => ['tool-call', 'reasoning'].includes(block.type)))
-  assert.deepEqual(requests[5].messages.filter(m => m.source.kind === 'user')[0], requests[0].messages.find(m => m.source.kind === 'user'))
-  assert.equal(blocks(requests[5].messages).filter(block => block.type === 'image').length, 1)
+  assert.deepEqual(requests[5].messages.find(m => m.source.kind === 'user').content, [text('第一条 原样  ')])
+  assert.equal(blocks(requests[5].messages).filter(block => block.type === 'image').length, 0)
   const history = await logged(dir)
   assert.ok(history.some(e => e.type === 'tool/call' && e.callId === 'one' && e.body.includes('require_escalated')))
   assert.ok(history.some(e => e.type === 'tool/result' && e.body.includes('[image]')))
@@ -304,35 +268,7 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   assert.deepEqual(replay.agent.session.deriveMessages(), surface)
 })
 
-test('75% pressure uses the projected history through consecutive folds', { timeout: 25_000 }, async t => {
-  const f = await fixture(t, [1, 2, 3, 4, 5].map(n => request => [
-    delta(`step ${n}`), shell(`batch-${n}`, windows ? `'${n}'.PadRight(8000, 'x')` : `printf '${n}'; printf 'x%.0s' {1..7999}`),
-    { type: 'usage', usage: { inputTokens: request.messages.reduce((total, message) => total + f.ctx.tokenMeter.estimateMessage(message), 600), outputTokens: 64 } },
-  ]).concat([() => [delta('finish')], () => [delta('next')]]), 8700)
-  assert.equal(f.ctx.get('compaction'), undefined)
-  assert.equal(f.ctx.agentPresets.serviceFor(f.agent, 'compaction'), undefined)
-  f.agent.followup(user('start'))
-  await f.agent.whenIdle()
-  assert.deepEqual(f.errors, [])
-  for (const request of f.requests) {
-    assert.deepEqual(request.tools, f.requests[0].tools)
-    assert.deepEqual(request.toolHistory.tools, f.requests[0].tools)
-    assert.deepEqual(request.messages[0], f.requests[0].messages[0])
-  }
-  const ids = request => blocks(request.messages).filter(block => block.type === 'tool-call').map(block => block.id)
-  assert.deepEqual(f.requests.slice(1).map(ids), [
-    ['batch-1'], ['batch-1', 'batch-2'], ['batch-2', 'batch-3'],
-    ['batch-3', 'batch-4'], ['batch-4', 'batch-5'],
-  ])
-  assert.deepEqual(allText(f.requests[5].messages).filter(text => text.startsWith('step ')), ['step 1', 'step 2', 'step 3', 'step 4', 'step 5'])
-  assert.equal(f.agent.session.snapshotEvents().filter(event => event.type === 'plugin:raw-mode/archive').length, 3)
-  f.agent.followup(user('continue'))
-  await f.agent.whenIdle()
-  assert.deepEqual(f.errors, [])
-  assert.deepEqual(ids(f.requests[6]), [])
-  assert.deepEqual((await logged(f.dir)).filter(e => e.type === 'tool/result').map(e => e.callId), [1, 2, 3, 4, 5].map(n => `batch-${n}`))
-})
-
+// PRESSURE_CASES
 test('fold reloads instructions on edits, deletion and workspace change; replay does not read disk', async t => {
   const f = await fixture(t, [
     () => [delta('progress'), shell('first', 'echo obsolete')], () => [delta('answer')],
@@ -345,7 +281,7 @@ test('fold reloads instructions on edits, deletion and workspace change; replay 
     assert.deepEqual(f.errors, [])
     const request = f.requests.at(-1)
     assert.deepEqual(request.tools, f.requests[0].tools)
-    assert.equal(request.messages.filter(m => m.source.kind === 'runtime-context').length, 1)
+    assert.ok(!allText(request.messages).some(text => text.includes('Current working directory:')))
     return allText(request.messages).join('\n')
   }
   await writeFile(file, 'first baseline')
@@ -361,7 +297,7 @@ test('fold reloads instructions on edits, deletion and workspace change; replay 
   await writeFile(join(other, 'AGENTS.md'), 'other rule')
   await f.ctx.workingDirectory.set(f.agent, other)
   const last = await send('four')
-  assert.ok(last.includes(JSON.stringify(other)))
+  assert.doesNotMatch(last, /Current working directory:/)
   assert.match(last, /other rule/)
   assert.deepEqual(allText(f.requests.at(-1).messages.filter(m => ['user', 'model'].includes(m.source.kind))),
     ['one', 'progress', 'answer', 'two', 'second', 'three', 'third', 'four'])
@@ -373,55 +309,7 @@ test('fold reloads instructions on edits, deletion and workspace change; replay 
   assert.deepEqual(replay.agent.session.deriveMessages(), surface)
 })
 
-test('cached provider usage triggers a fold before local estimates, then resets', { timeout: 15_000 }, async t => {
-  const f = await fixture(t, [
-    () => [shell('old', 'echo old')],
-    () => [shell('second', 'echo second')],
-    () => [shell('third', 'echo third'), { type: 'usage', usage: { inputTokens: 963, cacheReadTokens: 276626, outputTokens: 1353 } }],
-    () => [shell('fourth', 'echo fourth')],
-    () => [delta('done')],
-  ], 272_000)
-  f.agent.followup(user('start'))
-  await f.agent.whenIdle()
-  assert.deepEqual(f.errors, [])
-  const results = request => request.messages.filter(m => m.role === 'tool').map(m => m.toolCallId)
-  assert.deepEqual(results(f.requests[3]), ['second', 'third'])
-  assert.deepEqual(results(f.requests[4]), ['second', 'third', 'fourth'])
-  assert.deepEqual((await logged(f.dir)).filter(e => e.type === 'tool/result').map(e => e.callId), ['old'])
-})
-
-test('overflow retries only after folding and stops if the same step still overflows', { timeout: 15_000 }, async t => {
-  const failure = { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'context overflow' }
-  const overflow = () => [{ type: 'finish', reason: { kind: 'error', failure } }]
-  const f = await fixture(t, [
-    () => [delta('progress'), shell('old', 'echo old')],
-    () => [shell('last-2', 'echo two')],
-    () => [shell('last-1', 'echo three')],
-    async () => {
-      await writeFile(join(f.dir, 'AGENTS.md'), 'updated between attempts')
-      return overflow()
-    }, overflow, () => [delta('unexpected retry')],
-  ])
-  await writeFile(join(f.dir, 'AGENTS.md'), 'before overflow')
-  f.ctx.on('agent/request-error', async () => ({ kind: 'retry' }))
-  f.agent.followup(user('start'))
-  await f.agent.whenIdle()
-  assert.equal(f.requests.length, 5)
-  assert.equal(f.errors.length, 1)
-  assert.equal(f.errors[0].code, failure.code)
-  assert.deepEqual(f.requests[4].tools, f.requests[0].tools)
-  assert.deepEqual(f.requests[4].toolHistory.tools, f.requests[0].tools)
-  const retry = f.requests[4].messages
-  assert.deepEqual(retry.filter(m => m.role === 'tool').map(m => m.toolCallId), ['last-2', 'last-1'])
-  assert.ok(allText(retry).includes('progress'))
-  assert.deepEqual(retry[0], f.requests[0].messages[0])
-  assert.match(allText(retry).join(''), /updated between attempts/)
-  assert.doesNotMatch(allText(retry).join(''), /before overflow/)
-  assert.equal(retry.filter(m => m.source.kind === 'runtime-context').length, 1)
-  assert.ok(allText(retry).join('').includes(archivePath(f.dir)))
-  assert.deepEqual((await logged(f.dir)).filter(e => e.type === 'tool/result').map(e => e.callId), ['old'])
-})
-
+// OVERFLOW_CASES
 test('stop cancels native process tree and next input archives the interrupted step', { timeout: 25_000 }, async t => {
   const childScript = `
 $ErrorActionPreference = 'Stop'
@@ -496,11 +384,11 @@ Start-Process $pwsh -Verb Open -WhatIf
   assert.doesNotMatch(output, /\[exit code:/)
 })
 
-test('pwsh validates seconds and ignores obsolete native arguments', { skip: !windows }, async t => {
+test('shell validates seconds and ignores obsolete native arguments', async t => {
   const invalid = [0, 1.5, '10', null, 14401]
   const f = await fixture(t, [
     ...invalid.map((timeout_s, i) => () => [shell(`invalid-${i}`, "'must not run'", { timeout_s })]),
-    () => [shell('valid', "'ran in workspace'", { timeout_s: 14400, timeoutMs: 1, workdir: 'does-not-exist' })],
+    () => [shell('valid', "echo 'ran in workspace'", { timeout_s: 14400, timeoutMs: 1, workdir: 'does-not-exist' })],
     () => [delta('done')],
   ])
   f.agent.followup(user('check timeout_s'))
@@ -512,28 +400,11 @@ test('pwsh validates seconds and ignores obsolete native arguments', { skip: !wi
   assert.match(outputs.at(-1), /ran in workspace/)
 })
 
-test('pwsh resolves installed ripgrep and searches the fold archive', { skip: !windows, timeout: 15000 }, async t => {
-  const originalPath = process.env.PATH
-  const f = await fixture(t, [
-    () => [shell('save', "'find this archived line'")], () => [delta('saved')],
-    () => [shell('search', `rg --version; rg -n '^find this archived line\\r?$' -- '${archivePath(f.dir).replaceAll("'", "''")}'`)],
-    () => [delta('done')],
-  ])
-  for (const prompt of ['save', 'search']) {
-    f.agent.followup(user(prompt))
-    await f.agent.whenIdle()
-  }
-  assert.deepEqual(f.errors, [])
-  const output = allText(f.requests.at(-1).messages.filter(m => m.role === 'tool')).join('')
-  assert.match(output, /ripgrep \d+/)
-  assert.match(output, /\d+:find this archived line/)
-  assert.equal(process.env.PATH, originalPath)
-})
-
+// PATH_CASES
 test('foreground deadlines kill rather than promote; closed stdin and native error behavior', { timeout: 15_000 }, async t => {
   const f = await fixture(t, [
     () => [delta('first'), shell('stdin', windows ? "if ([Console]::ReadLine() -eq $null) { 'stdin closed' }; $PSStyle.OutputRendering; [Environment]::GetCommandLineArgs() | Select-Object -First 5" : "read -r line || echo 'stdin closed'")],
-    () => [delta('second'), shell('timeout', windows ? 'Start-Sleep -Seconds 10' : 'sleep 10', windows ? { timeout_s: 1 } : { timeoutMs: 300 })],
+    () => [delta('second'), shell('timeout', windows ? 'Start-Sleep -Seconds 10' : 'sleep 10', { timeout_s: 1 })],
     () => [delta('third'), shell('exit', windows ? "cmd.exe /c exit 9; if ($?) { 'unexpected success' }; \"native=$LASTEXITCODE\"; exit $LASTEXITCODE" : "echo native=9; exit 9")],
     () => [delta('fourth'), shell('background', "echo 'must not run'", { run_in_background: true })],
     () => [delta('end')],
@@ -544,14 +415,14 @@ test('foreground deadlines kill rather than promote; closed stdin and native err
   const outputs = f.requests.at(-1).messages.filter(m => m.role === 'tool').map(m => allText([m]).join(''))
   assert.match(outputs[0], windows ? /stdin closed\r?\nPlainText/ : /stdin closed/)
   if (windows) assert.match(outputs[0], /^-NoProfile\r?$/im)
-  assert.match(outputs[1], windows ? /\[timed out after 1000ms\]/ : /\[timed out after 300ms\]/)
+  assert.match(outputs[1], /\[timed out after 1000ms\]/)
   assert.doesNotMatch(outputs[1], /moved to background/)
   assert.match(outputs[2], /native=9\r?\n+\[exit code: 9\]/)
   assert.doesNotMatch(outputs[2], /NativeCommandExitException|unexpected success/)
   assert.match(outputs[3], /run_in_background is disabled/)
 })
 
-test('cold session replay deduplicates archive lines and repairs a torn append', { timeout: 20_000 }, async t => {
+test('cold session replay resumes the plain text log from the persisted session cursor', { timeout: 20_000 }, async t => {
   const multiline = windows
     ? "1..700 | ForEach-Object { \"行 $_\" }; '<<<END:777>>>'; '<<<SEQ:777 tool/result>>>'"
     : "printf '行 %d\\n' {1..700}; echo '<<<END:777>>>'; echo '<<<SEQ:777 tool/result>>>'"
@@ -570,18 +441,18 @@ test('cold session replay deduplicates archive lines and repairs a torn append',
   const before = await logged(f.dir)
   const output = before.find(e => e.type === 'tool/result' && e.callId === 'before').body
   assert.match(output, /行 349\r?\n行 350\r?\n行 351/)
-  assert.match(output, /^\\<<<END:777>>>\r?$/m)
-  assert.match(output, /^\\<<<SEQ:777 tool\/result>>>\r?$/m)
+  assert.match(output, /^<<<END:777>>>\r?$/m)
+  assert.match(output, /^<<<SEQ:777 tool\/result>>>\r?$/m)
   const seed = f.agent.session.snapshotEvents()
   const surface = f.agent.session.deriveMessages()
   await f.handle.dispose()
-  await appendFile(archivePath(f.dir), '<<<SEQ:999 tool/result>>>\n' + '界\n'.repeat(10_000) + '<<<END:999>>>')
+
   const restored = await f.start(seed)
   assert.deepEqual(restored.agent.session.deriveMessages(), surface)
   restored.agent.followup(user('three'))
   await restored.agent.whenIdle()
   assert.deepEqual(f.errors, [])
-  assert.deepEqual(allText(f.requests[4].messages).slice(-4), ['two', 'middle', 'turn two', 'three'])
+  assert.deepEqual(allText(f.requests[4].messages.filter(m => m.source.kind !== 'raw-mode-archive')).slice(-4), ['two', 'middle', 'turn two', 'three'])
   const after = await logged(f.dir)
   assert.deepEqual(after.slice(0, before.length), before)
   assert.deepEqual(after.filter(e => e.type === 'tool/result').map(e => e.callId), ['before', 'middle'])
@@ -623,10 +494,10 @@ test('one model step can batch native shell calls, but DSH runs them in order', 
   const f = await fixture(t, [() => [
     shell('first', windows ? "Start-Sleep -Milliseconds 400; Set-Content -LiteralPath batch.txt -Value 'first'; 'first done'"
       : "sleep 0.4; echo first > batch.txt; echo 'first done'"),
-    call('second', shellName, { description: 'Read and update the batch marker', command: windows
+    call('second', shellName, { command: windows
       ? "(Get-Content -LiteralPath batch.txt) + ' then second'; Set-Content -LiteralPath batch.txt -Value 'second'"
       : 'echo "$(cat batch.txt) then second"; echo second > batch.txt' }, 2),
-    call('third', shellName, { description: 'Read the final batch marker', command: windows
+    call('third', shellName, { command: windows
       ? "(Get-Content -LiteralPath batch.txt) + ' then third'" : 'echo "$(cat batch.txt) then third"' }, 3),
   ], () => [delta('done')]])
   assert.equal(f.ctx.agentLoop.config.maxParallelToolCalls.get(), 10)
@@ -670,7 +541,7 @@ test('the real OpenAI-compatible adapter sends native startup context and stable
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
   assert.equal(wire.length, 3)
-  assert.deepEqual(wire[0].tools.map(tool => tool.function.name).sort(), ['ask_user_question', shellName, 'read_image'])
+  assert.deepEqual(wire[0].tools.map(tool => tool.function.name).sort(), [shellName, 'read_image'])
   assert.deepEqual(wire[2].tools, wire[0].tools)
   assert.deepEqual(wire[2].messages[0], wire[0].messages[0])
   assert.ok(JSON.stringify(wire[2].messages).includes(JSON.stringify(archivePath(f.dir)).slice(1, -1)))
@@ -679,10 +550,7 @@ test('the real OpenAI-compatible adapter sends native startup context and stable
   for (const payload of [initial, afterFold]) {
     assert.match(payload, /Native workspace rule: preserve the startup fixture\./)
     assert.equal(payload.match(/Native workspace rule:/g).length, 1)
-    assert.equal(payload.match(/The following information describes your current session:/g)?.length, 1)
-    const cwd = JSON.stringify(`Current working directory: ${JSON.stringify(f.dir)}.`).slice(1, -1)
-    assert.ok(payload.includes(cwd), payload)
-    assert.doesNotMatch(payload, /NOISE/)
+    assert.doesNotMatch(payload, /The following information describes your current session:|Current working directory:|NOISE/)
   }
   assert.deepEqual(wire[1].messages.slice(0, wire[0].messages.length), wire[0].messages)
   assert.match(JSON.stringify(wire[1].messages.find(m => m.role === 'tool')), /wire fixture/)

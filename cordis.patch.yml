@@ -4,22 +4,22 @@
       config:
         id: raw-mode
         name: Raw Mode
-        description: Native shell, image reading and user questions with temporary session archives
+        description: Native shell and image reading with temporary session archives
         plugins:
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
               complete: true
-              includeRuntimeContext: true
+              includeRuntimeContext: false
               prefix: !!js |-
                 (() => {
                   const windows = process.platform === 'win32'
                   const shell = windows ? 'pwsh' : 'bash'
                   const system = windows ? 'Windows with PowerShell 7' : process.platform === 'darwin' ? 'macOS with Bash' : 'Linux with Bash'
                   return `You are running in ${system}.
-                Available tools: \`${shell}\` (supports custom timeout), \`read_image\`, and \`ask_user_question\` for decisions only the user can make.
+                Available tools: \`${shell}\` (supports custom timeout) and \`read_image\`.
                 On each new user message, past tool calls and tool outputs are archived to a temporary log file to keep context clean, while all user messages and your text responses remain in history. If you need earlier tool outputs, read or search the archived log file via \`${shell}\`.
-                Carry the user's request through to a complete, verified result; make reasonable assumptions for routine choices and keep working rather than stopping at a plan, partial fix, or minor obstacle. Only reply without calling a tool when the requested work is genuinely finished, or when blocked by a hard constraint or irreversible decision only the user can resolve.`
+                Reply without calling a tool when you are done or need user input.\n`
                 })()
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
@@ -36,7 +36,7 @@
                 config:
                   timeoutMs: 120000
                   maxTimeoutMs: 14400000
-                  maxOutputBytes: 32768
+                  maxOutputBytes: 49152
                   maxSpillBytes: 9007199254740991
               - id: tool-pwsh
                 name: '@deepseek-ai/dsh-tool-pwsh'
@@ -48,8 +48,6 @@
                 name: '@deepseek-ai/dsh-tool-bash'
                 disabled: !!js process.platform === 'win32'
                 config: *foreground
-          - id: tool-ask-user
-            name: '@deepseek-ai/dsh-tool-ask-user'
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
             config:
