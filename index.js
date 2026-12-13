@@ -2,7 +2,6 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { open } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { StringDecoder } from 'node:string_decoder'
-import { stripVTControlCharacters } from 'node:util'
 import { loadBaselineInstructions } from '@deepseek-ai/dsh-agent-instructions'
 import SandboxBashExecutor from '@deepseek-ai/dsh-bash-sandbox'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -11,7 +10,7 @@ import SandboxPwshExecutor from '@deepseek-ai/dsh-pwsh-sandbox'
 import * as sessionApi from '@deepseek-ai/dsh-session'
 import { estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
 import * as pipeline from '@deepseek-ai/dsh-tools/pipeline'
-import { archive } from './archive.js'
+import { archive, plain } from './archive.js'
 
 // DSH moved plugin records and native tool dispatch in separate releases.
 const require = createRequire(import.meta.url)
@@ -21,7 +20,9 @@ const MARKER = 'raw-mode-archive'
 const windows = process.platform === 'win32'
 const shellName = windows ? 'pwsh' : 'bash'
 const TOOLS = new Set([shellName, 'read_image'])
-const PREVIEW = 24 * 1024
+const HEAD_PREVIEW = 6 * 1024
+const TAIL_PREVIEW = 14 * 1024
+const escalationHint = /(?:^|\r?\n)\[sandbox: escalation available[^\r\n\]]*\](?=\r?\n|$)/g
 const activeCall = new AsyncLocalStorage()
 const pendingSpills = new WeakMap()
 const sessionSpills = new WeakMap()
@@ -99,17 +100,15 @@ function installTools(ctx, config) {
   ctx.tools.guard(exec => TOOLS.has(exec.name) ? undefined : 'Tool unavailable in Raw Mode')
 }
 
-// Also remove escape introducers left behind when a preview cuts through an ANSI sequence.
-const plain = text => stripVTControlCharacters(text).replace(/[\x1b\x90\x98\x9b-\x9f]/g, '')
-
 export async function preview(output) {
   if (!output.truncated || !output.spillPath) return { ...output, text: plain(output.text) }
   const file = await open(output.spillPath, 'r')
   try {
     const { size } = await file.stat()
-    const length = Math.min(PREVIEW, Math.floor(size / 2))
-    const head = Buffer.alloc(length)
-    const tail = Buffer.alloc(length)
+    const headLength = Math.min(HEAD_PREVIEW, Math.floor(size / 3))
+    const tailLength = Math.min(TAIL_PREVIEW, size - headLength)
+    const head = Buffer.alloc(headLength)
+    const tail = Buffer.alloc(tailLength)
     await file.read(head, 0, head.length, 0)
     await file.read(tail, 0, tail.length, size - tail.length)
     const start = tail.findIndex(byte => (byte & 0xc0) !== 0x80)
@@ -377,6 +376,10 @@ export default class RawMode extends SandboxExecutor {
         sessionSpills.get(session).set(exec.callId, spills)
       }
       if (result.isError) return { kind: 'block', feedback: result.content, info: result.error?.info, additionalContexts: result.additionalContexts }
+      if (exec.name === shellName && result.value?.sandbox?.denied) {
+        const content = result.content.map(block => block.type === 'text' ? { ...block, text: block.text.replace(escalationHint, '') } : block)
+        return { kind: 'accept', content }
+      }
       return { kind: 'accept', value: result.value }
     }, { prepend: true })
     ctx.on('agent/request-error', async (payload, next) => {
@@ -394,9 +397,7 @@ export default class RawMode extends SandboxExecutor {
     const started = super.execute({ ...spec, signal })
     const exec = activeCall.getStore()
     const done = started.then(execution => execution.result()).then(async result => {
-      const stdoutSpillPath = result.stdout.spillPath
-      const stderrSpillPath = result.stderr.spillPath
-      if (exec && (stdoutSpillPath || stderrSpillPath)) pendingSpills.set(exec, { stdoutSpillPath, stderrSpillPath })
+      if (exec && (result.stdout.spillPath || result.stderr.spillPath)) pendingSpills.set(exec, result)
       return { ...result, stdout: await preview(result.stdout), stderr: await preview(result.stderr) }
     })
     this.#running.add(done)

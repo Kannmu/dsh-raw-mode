@@ -24,6 +24,7 @@ import { ShellEnvRegistry } from '@deepseek-ai/dsh-shell-env'
 import Subprocess from '@deepseek-ai/dsh-subprocess-local'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { archive } from '../archive.js'
 import manifest from '../package.json' with { type: 'json' }
 
 const windows = process.platform === 'win32'
@@ -159,7 +160,8 @@ test('bundle selects exactly one matching shell and prompt per host', () => {
     assert.ok(!plugins.some(p => p.id === 'tool-ask-user'))
     const active = plugins.find(p => p.id === 'raw-shell').config.filter(p => !p.disabled)
     assert.deepEqual(active.map(p => p.name), [manifest.name, `@deepseek-ai/dsh-tool-${name}`])
-    assert.equal(active[0].config.maxOutputBytes, 49152)
+    assert.equal(active[0].config.maxOutputBytes, 20480)
+    assert.equal(active[0].config.maxSpillBytes, 134217728)
     assert.deepEqual(active[1].config, { enableRunInBackground: false, promoteOnTimeout: false })
   }
 })
@@ -192,7 +194,7 @@ test('stale escalation fields cannot override the standing session policy', { ti
   await assert.rejects(readFile(join(f.dir, 'marker.txt')), { code: 'ENOENT' })
   const outputs = f.requests[2].messages.filter(m => m.role === 'tool').map(m => allText([m]).join(''))
   assert.match(outputs[0], /\[sandbox: file access denied under read-only mode\]/)
-  assert.doesNotMatch(outputs[0], /write succeeded/)
+  assert.doesNotMatch(outputs[0], /write succeeded|sandbox: escalation available|sandbox_permissions/)
   assert.match(outputs[1], /read works/)
   setSandboxMode(f.agent.session, 'danger-full-access')
   f.agent.followup(user('Write using the new standing policy'))
@@ -244,7 +246,9 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   const spill = allText(requests[2].messages).join('\n').match(/\[output truncated; full output: ([^\r\n]+)\]/)[1]
   const full = await readFile(spill, 'utf8')
   assert.equal(full, 'HEAD' + '界'.repeat(25000) + 'TAIL')
-  assert.match(allText(requests[2].messages).join('\n'), /HEAD.*\n\[\d+ bytes omitted\]\n.*TAIL/)
+  const head = 'HEAD' + '界'.repeat(Math.floor((6144 - 4) / 3))
+  const tail = '界'.repeat(Math.floor((14336 - 4) / 3)) + 'TAIL'
+  assert.ok(allText(requests[2].messages).some(value => value.includes(`${head}\n[${Buffer.byteLength(full) - 20480} bytes omitted]\n${tail}`)))
   assert.ok(requests[3].messages.some(m => m.role === 'tool' && m.content.some(block => block.type === 'image')), JSON.stringify(requests[3].messages.at(-1)))
   agent.followup(user('第二条'))
   await agent.whenIdle()
@@ -254,6 +258,9 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   assert.deepEqual(requests[5].messages.find(m => m.source.kind === 'user').content, [text('第一条 原样  ')])
   assert.equal(blocks(requests[5].messages).filter(block => block.type === 'image').length, 0)
   const history = await logged(dir)
+  const result = history.find(e => e.type === 'tool/result' && e.callId === 'two').body
+  assert.ok(result.includes(`[stdout]\n${full}\n[stderr]\n\n[status]\n`))
+  assert.doesNotMatch(result, /Presentation:|bytes omitted/)
   assert.ok(history.some(e => e.type === 'tool/call' && e.callId === 'one' && e.body.includes('require_escalated')))
   assert.ok(history.some(e => e.type === 'tool/result' && e.body.includes('[image]')))
   assert.ok(history.some(e => e.type === 'user/message' && e.body.includes('[image]')))
@@ -266,6 +273,42 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   await f.handle.dispose()
   const replay = await f.start(seed)
   assert.deepEqual(replay.agent.session.deriveMessages(), surface)
+})
+
+test('spills preserve literal stream markers, UTF-8, split ANSI escapes and later blocks', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-raw-spill-'))
+  t.after(async () => {
+    await rm(archivePath(dir), { force: true })
+    await rm(dir, { recursive: true, force: true })
+  })
+  const out = 'a'.repeat(16383) + '界\n[stderr]\nfrom stdout'
+  const err = 'b'.repeat(16382) + '\x1b[31mBEG\x1b[0m\n[stderr]\n' + 'x'.repeat(21000) + 'END'
+  const stdout = { spillPath: join(dir, 'out'), text: 'tail' }
+  const stderr = { spillPath: join(dir, 'err'), text: 'tail' }
+  await writeFile(stdout.spillPath, out)
+  await writeFile(stderr.spillPath, err)
+  const status = { exitCode: 7, timedOut: false, signal: null, sandbox: { denied: false } }
+  const spills = new Map([
+    ['both', { stdout, stderr, ...status }],
+    ['only', { stdout: { text: '' }, stderr, ...status }],
+    ['expired', { stdout, stderr: { spillPath: join(dir, 'gone') } }],
+  ])
+  const events = [...spills.keys()].map((toolCallId, seq) => ({
+    seq, time: 1, type: 'tool/result', data: { meta: { cwd: dir },
+      message: { toolCallId, content: [text('preview'), text('after')] } },
+  }))
+  const session = { id: basename(dir), snapshotEvents: () => events, eventAt: seq => events[seq] }
+  const path = await archive(session, 2, undefined, spills)
+  assert.equal(spills.size, 0)
+  const records = await logged(dir)
+  const clean = err.replace(/\x1b\[\d+m/g, '')
+  for (const [i, id, value] of [[0, 'both', out], [1, 'only', '']]) {
+    assert.equal(records[i].body, `Call ID: ${id}\nError: no\n[stdout]\n${value}\n[stderr]\n${clean}\n[status]\n${JSON.stringify(status)}\nafter`)
+  }
+  assert.equal(records[2].body, 'Call ID: expired\nError: no\npreview\nafter')
+  await rm(path)
+  await archive(session, 2, undefined, spills)
+  assert.deepEqual((await logged(dir)).map(e => e.body), ['both', 'only', 'expired'].map(id => `Call ID: ${id}\nError: no\npreview\nafter`))
 })
 
 // PRESSURE_CASES

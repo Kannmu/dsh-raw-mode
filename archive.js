@@ -1,11 +1,15 @@
+import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { lstat, mkdir, readFile, appendFile, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { stripVTControlCharacters } from 'node:util'
+import { StringDecoder } from 'node:string_decoder'
+import { promisify, stripVTControlCharacters } from 'node:util'
 
 const cursors = new WeakMap()
-const plain = text => stripVTControlCharacters(text).replace(/[\x1b\x90\x98\x9b-\x9f]/g, '')
+const hardened = new Set()
+const run = promisify(execFile)
+export const plain = text => stripVTControlCharacters(text).replace(/[\x1b\x90\x98\x9b-\x9f]/g, '')
 const imageExtension = type => ({ 'image/jpeg': '.jpg', 'image/png': '.png', 'image/gif': '.gif', 'image/webp': '.webp' })[type] ?? '.img'
 
 function renderArgs(raw) {
@@ -17,13 +21,22 @@ function renderArgs(raw) {
     : `${JSON.stringify(name)}: ${JSON.stringify(value)}`).join('\n')
 }
 
-async function privateDirectory(path) {
-  await mkdir(path, { recursive: true, mode: 0o700 })
+async function privateDirectory(path, root = false) {
+  const created = await mkdir(path, { recursive: true, mode: 0o700 })
   const stat = await lstat(path)
   const uid = process.getuid?.()
   if (!stat.isDirectory() || (uid !== undefined && (stat.uid !== uid || (stat.mode & 0o077)))) {
     throw new Error('Raw Mode needs a private temporary directory: ' + path)
   }
+  if (process.platform !== 'win32' || !root) return
+  if (created) hardened.delete(path)
+  if (hardened.has(path)) return
+  const { stdout } = await run('whoami', ['/user', '/fo', 'csv', '/nh'], { windowsHide: true })
+  const sid = stdout.match(/"(S-1-[\d-]+)"\s*$/)?.[1]
+  if (!sid) throw new Error('Cannot determine Windows user SID for archive permissions')
+  await run('icacls', [path, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`,
+    '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F'], { windowsHide: true })
+  hardened.add(path)
 }
 
 async function checkFile(path) {
@@ -43,27 +56,72 @@ async function saveImage(attachments, ref, filesDir) {
   return `[image] ${path} (${ref.mediaType}, ${ref.width}x${ref.height})`
 }
 
-// Expand each native stream independently, keeping the other stream and exit markers.
-async function expandOutput(text, spill) {
-  if (!spill) return text
-  for (const stream of ['stderr', 'stdout']) {
-    const path = spill[`${stream}SpillPath`]
-    if (!path) continue
-    const notice = `\n[output truncated; full output: ${path}]`
-    const end = text.lastIndexOf(notice)
-    if (end < 0) continue
-    const marker = '[stderr]\n'
-    const start = stream === 'stdout' ? 0 : text.lastIndexOf(marker, end) + marker.length
-    try {
-      const full = plain(await readFile(path, 'utf8'))
-      text = text.slice(0, start) + full + text.slice(end + notice.length)
-    } catch { /* Expired spill: keep the journaled preview. */ }
+function stripAnsiChunk(text, state) {
+  if (state.kind === 'normal' && !/[\x1b\x90\x98\x9b-\x9f]/.test(text)) return text
+  let output = ''
+  for (const char of text) {
+    const code = char.charCodeAt(0)
+    if (state.kind === 'csi') {
+      if (code >= 0x40 && code <= 0x7e) state.kind = 'normal'
+      continue
+    }
+    if (state.kind === 'string') {
+      if (code === 0x07 || code === 0x9c) state.kind = 'normal'
+      else if (code === 0x1b) state.kind = 'string-escape'
+      continue
+    }
+    if (state.kind === 'string-escape') {
+      state.kind = code === 0x5c ? 'normal' : 'string'
+      continue
+    }
+    if (state.kind === 'escape') {
+      if (char === '[') state.kind = 'csi'
+      else if (']PX^_'.includes(char)) state.kind = 'string'
+      else state.kind = 'normal'
+      continue
+    }
+    if (code === 0x1b) state.kind = 'escape'
+    else if (code === 0x9b) state.kind = 'csi'
+    else if (code === 0x9d || code === 0x90 || code === 0x98 || code === 0x9e || code === 0x9f) state.kind = 'string'
+    else output += char
   }
-  return text
+  return output
+}
+
+async function streamPlain(log, file) {
+  const decoder = new StringDecoder('utf8')
+  const state = { kind: 'normal' }
+  for await (const chunk of file.createReadStream({ highWaterMark: 16 * 1024, autoClose: false })) {
+    const text = stripAnsiChunk(decoder.write(chunk), state)
+    if (text) await log.writeFile(text)
+  }
+  const text = stripAnsiChunk(decoder.end(), state)
+  if (text) await log.writeFile(text)
+}
+
+async function writeOutput(log, { stdout, stderr, exitCode, timedOut, signal, stopped, sandbox }, fallback) {
+  const files = []
+  try {
+    for (const stream of [stdout, stderr]) {
+      if (!stream.spillPath) continue
+      const file = await open(stream.spillPath, 'r').catch(() => null)
+      if (!file) return await log.writeFile(fallback)
+      files.push(file)
+    }
+    let index = 0
+    for (const [label, stream] of [['[stdout]\n', stdout], ['\n[stderr]\n', stderr]]) {
+      await log.writeFile(label)
+      if (stream.spillPath) await streamPlain(log, files[index++])
+      else await log.writeFile(plain(stream.text))
+    }
+    await log.writeFile(`\n[status]\n${JSON.stringify({ exitCode, timedOut, stopped, signal, sandbox })}`)
+  } finally {
+    await Promise.all(files.map(file => file.close()))
+  }
 }
 
 async function renderRecord({ seq, type, time, data }, attachments, spills, filesDir) {
-  const lines = []
+  const lines = [`=== [seq ${seq} | ${type} | ${time}] ===`]
   if (type === 'tool/call') {
     lines.push(`Tool: ${data.name}`, `Call ID: ${data.callId}`, renderArgs(data.arguments))
   } else {
@@ -72,7 +130,6 @@ async function renderRecord({ seq, type, time, data }, attachments, spills, file
     if (type === 'tool/result') {
       lines.push(`Call ID: ${message.toolCallId}`, `Error: ${message.isError ? 'yes' : 'no'}`)
       if (data.error) lines.push(JSON.stringify(data.error))
-      if (data.meta !== undefined) lines.push(`Presentation: ${JSON.stringify(data.meta)}`)
       blocks = message.content
       spill = spills?.get(message.toolCallId)
     } else if (type === 'user/message' || type === 'assistant/message') {
@@ -82,12 +139,14 @@ async function renderRecord({ seq, type, time, data }, attachments, spills, file
     } else return
     for (const block of blocks) {
       if (block.type === 'image') lines.push(await saveImage(attachments, block.attachment, filesDir))
-      else if (block.type === 'text') lines.push(await expandOutput(block.text, spill))
-      else if (block.type === 'tool-call') lines.push(`Tool: ${block.name}`, `Call ID: ${block.id}`, renderArgs(block.arguments))
+      else if (block.type === 'text') {
+        lines.push(spill ? { spill, fallback: block.text } : block.text)
+        spill = undefined
+      } else if (block.type === 'tool-call') lines.push(`Tool: ${block.name}`, `Call ID: ${block.id}`, renderArgs(block.arguments))
       else lines.push(`[${block.type}] ${JSON.stringify(block)}`)
     }
   }
-  return `=== [seq ${seq} | ${type} | ${time}] ===\n${lines.join('\n')}\n\n`
+  return lines
 }
 
 export async function archive(session, through, attachments, spills) {
@@ -100,18 +159,30 @@ export async function archive(session, through, attachments, spills) {
   if (last === undefined) {
     last = session.snapshotEvents().findLast(event => event.type === 'plugin:raw-mode/archive')?.data.through ?? -1
   }
-  await privateDirectory(dir)
-  await checkFile(path)
-  let written = false
-  for (let seq = last + 1; seq <= through; seq++) {
-    const event = session.eventAt(seq)
-    const record = await renderRecord(event, attachments, spills, filesDir)
-    if (record) {
-      await appendFile(path, record, { mode: 0o600 })
-      written = true
-      if (event.type === 'tool/result') spills?.delete(event.data.message.toolCallId)
+  await privateDirectory(dir, true)
+  const exists = await checkFile(path)
+  if (!exists) last = -1
+  let log
+  try {
+    for (let seq = last + 1; seq <= through; seq++) {
+      const event = session.eventAt(seq)
+      const record = await renderRecord(event, attachments, spills, filesDir)
+      if (record) {
+        log ??= await open(path, 'a', 0o600)
+        let text = ''
+        for (const line of record) {
+          if (typeof line === 'string') text += line + '\n'
+          else {
+            await log.writeFile(text)
+            await writeOutput(log, line.spill, line.fallback)
+            text = '\n'
+          }
+        }
+        await log.writeFile(text + '\n')
+        if (event.type === 'tool/result') spills?.delete(event.data.message.toolCallId)
+      }
+      cursors.set(session, seq)
     }
-    cursors.set(session, seq)
-  }
-  return written ? path : undefined
+    return log ? path : undefined
+  } finally { await log?.close() }
 }

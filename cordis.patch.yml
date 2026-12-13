@@ -36,8 +36,8 @@
                 config:
                   timeoutMs: 120000
                   maxTimeoutMs: 14400000
-                  maxOutputBytes: 49152
-                  maxSpillBytes: 9007199254740991
+                  maxOutputBytes: 20480
+                  maxSpillBytes: 134217728
               - id: tool-pwsh
                 name: '@deepseek-ai/dsh-tool-pwsh'
                 disabled: !!js process.platform !== 'win32'
